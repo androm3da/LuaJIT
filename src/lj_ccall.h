@@ -105,6 +105,22 @@ typedef union FPRArg {
   struct { LJ_ENDIAN_LOHI(float f; , float g;) };
 } FPRArg;
 
+#elif LJ_TARGET_HEXAGON
+
+/* Hexagon ABI: R0-R5 for args, R1:R0 for 64-bit return. */
+#define CCALL_NARG_GPR		6
+#define CCALL_NRET_GPR		2
+#define CCALL_NARG_FPR		0	/* Even hardfp uses GPRs for FP. */
+#define CCALL_NRET_FPR		0
+#define CCALL_SPS_EXTRA		4
+#define CCALL_SPS_FREE		0
+
+typedef intptr_t GPRArg;
+typedef union FPRArg {
+  double d;
+  struct { LJ_ENDIAN_LOHI(float f; , float g;) };
+} FPRArg;
+
 #else
 #error "Missing calling convention definitions for this architecture"
 #endif

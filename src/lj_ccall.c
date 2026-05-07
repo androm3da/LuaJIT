@@ -428,6 +428,74 @@
   if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
     sp = (uint8_t *)&cc->fpr[0].f;
 
+#elif LJ_TARGET_HEXAGON
+/* -- Hexagon calling conventions ----------------------------------------- */
+
+#define CCALL_HANDLE_STRUCTRET \
+  if (ctr->size > 8) { \
+    cc->retref = 1;  /* Large structs returned by reference. */ \
+    cc->gpr[ngpr++] = (GPRArg)dp; \
+  } else { \
+    cc->retref = 0;  /* Small structs (<=8 bytes) returned in R1:R0. */ \
+  }
+
+#define CCALL_HANDLE_COMPLEXRET \
+  if (ctr->size > 8) { \
+    cc->retref = 1;  /* complex double returned by reference. */ \
+    cc->gpr[ngpr++] = (GPRArg)dp; \
+  } else { \
+    cc->retref = 0;  /* complex float (8 bytes) returned in R1:R0. */ \
+  }
+
+#define CCALL_HANDLE_COMPLEXRET2 \
+  if (ctr->size == 2*sizeof(float)) {  /* Copy complex float from GPRs. */ \
+    ((intptr_t *)dp)[0] = cc->gpr[0]; \
+    ((intptr_t *)dp)[1] = cc->gpr[1]; \
+  }  /* complex double handled by retref. */
+
+#define CCALL_HANDLE_STRUCTARG \
+  /* Structs > 8 bytes: pass by value on the stack (Hexagon ByVal ABI). */ \
+  if (sz > 8) { \
+    sz = (sz + CTSIZE_PTR-1) & ~(CTSIZE_PTR-1); \
+    n = sz / CTSIZE_PTR; \
+    if (nsp + n > CCALL_MAXSTACK) goto err_nyi; \
+    dp = &cc->stack[nsp]; \
+    nsp += n; \
+    goto done; \
+  }
+
+#define CCALL_HANDLE_COMPLEXARG \
+  /* Complex double (16 bytes) passed by value on the stack. */ \
+  if (sz > 8) { \
+    sz = (sz + CTSIZE_PTR-1) & ~(CTSIZE_PTR-1); \
+    n = sz / CTSIZE_PTR; \
+    if (nsp + n > CCALL_MAXSTACK) goto err_nyi; \
+    dp = &cc->stack[nsp]; \
+    nsp += n; \
+    goto done; \
+  }
+
+#define CCALL_HANDLE_GPR \
+  if (n > 1) \
+    ngpr = (ngpr + 1u) & ~1u;  /* Align 64-bit values to regpair. */ \
+  if (ngpr < maxgpr) { \
+    dp = &cc->gpr[ngpr]; \
+    if (ngpr + n > maxgpr) { \
+      nsp += ngpr + n - maxgpr;  /* Assumes contiguous gpr/stack fields. */ \
+      if (nsp > CCALL_MAXSTACK) goto err_nyi;  /* Too many arguments. */ \
+      ngpr = maxgpr; \
+    } else { \
+      ngpr += n; \
+    } \
+    goto done; \
+  }
+
+#define CCALL_HANDLE_REGARG	CCALL_HANDLE_GPR
+
+#define CCALL_HANDLE_RET \
+  if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
+    sp = (uint8_t *)cc->gpr;  /* Float return in low word of R0. */
+
 #else
 #error "Missing calling convention definitions for this architecture"
 #endif

@@ -72,6 +72,13 @@ static MSize CALLBACK_OFS2SLOT(MSize ofs)
 #define CALLBACK_OFS2SLOT(ofs)		(((ofs)-CALLBACK_MCODE_HEAD)/8)
 #define CALLBACK_MAX_SLOT		(CALLBACK_OFS2SLOT(CALLBACK_MCODE_SIZE))
 
+#elif LJ_TARGET_HEXAGON
+
+#define CALLBACK_MCODE_HEAD		24
+#define CALLBACK_SLOT2OFS(slot)		(CALLBACK_MCODE_HEAD + 8*(slot))
+#define CALLBACK_OFS2SLOT(ofs)		(((ofs)-CALLBACK_MCODE_HEAD)/8)
+#define CALLBACK_MAX_SLOT		(CALLBACK_OFS2SLOT(CALLBACK_MCODE_SIZE))
+
 #else
 
 /* Missing support for this architecture. */
@@ -192,6 +199,51 @@ static void callback_mcode_init(global_State *g, uint32_t *page)
     *p = MIPSI_B | ((page-p-1) & 0x0000ffffu);
     p++;
     *p++ = MIPSI_LI | MIPSF_T(RID_R1) | slot;
+  }
+  lua_assert(p - page <= CALLBACK_MCODE_SIZE);
+}
+#elif LJ_TARGET_HEXAGON
+/* Local scatter helpers (lj_emit_hexagon.h is not included here). */
+static LJ_AINLINE uint32_t cb_hex_scat_ext(uint32_t u)
+{
+  return (((u >> 20) & 0xfffu) << 16) | ((u >> 6) & 0x3fffu);
+}
+
+static LJ_AINLINE uint32_t cb_hex_scat_s16_tfr(uint32_t u)
+{
+  return (((u >> 14) & 0x3u) << 22) | (((u >> 9) & 0x1fu) << 16) |
+	 ((u & 0x1ffu) << 5);
+}
+
+static LJ_AINLINE uint32_t cb_hex_scat_j22(int32_t d)
+{
+  uint32_t u = (uint32_t)d;
+  return (((u >> 13) & 0x1ffu) << 16) | ((u & 0x1fffu) << 1);
+}
+
+static void callback_mcode_init(global_State *g, uint32_t *page)
+{
+  uint32_t *p = page;
+  uint32_t target = (uint32_t)(uintptr_t)(void *)lj_vm_ffi_callback;
+  uint32_t ug = (uint32_t)(uintptr_t)(void *)g;
+  MSize slot;
+  /* Use R6-R8 (caller-saved scratch, NOT argument registers) to avoid
+  ** clobbering C arguments R0-R5 that the callback receives. */
+  /* Load target address into R6 via TFR + constant extender. */
+  *p++ = HEXI_EXT | cb_hex_scat_ext(target) | HEXF_PARSE_MID;
+  *p++ = (HEXI_TFR_RI | HEXF_D(RID_R6) | ((target & 0x3fu) << 5)) | HEXF_PARSE_END;
+  /* Load g pointer into R7 via TFR + constant extender. */
+  *p++ = HEXI_EXT | cb_hex_scat_ext(ug) | HEXF_PARSE_MID;
+  *p++ = (HEXI_TFR_RI | HEXF_D(RID_R7) | ((ug & 0x3fu) << 5)) | HEXF_PARSE_END;
+  /* Jump to target: jumpr R6. */
+  *p++ = (HEXI_JR | HEXF_S(RID_R6)) | HEXF_PARSE_END;
+  *p++ = HEXI_NOP | HEXF_PARSE_END;  /* Pad to 8-byte align. */
+  for (slot = 0; slot < CALLBACK_MAX_SLOT; slot++) {
+    /* Load slot number into R8: R8 = #slot. */
+    *p++ = (HEXI_TFR_RI | HEXF_D(RID_R8) | cb_hex_scat_s16_tfr(slot)) | HEXF_PARSE_END;
+    /* Jump back to header: jump #off. */
+    *p = (HEXI_J | cb_hex_scat_j22((int32_t)(page - p))) | HEXF_PARSE_END;
+    p++;
   }
   lua_assert(p - page <= CALLBACK_MCODE_SIZE);
 }
@@ -396,6 +448,24 @@ void lj_ccallback_mcode_free(CTState *cts)
 #define CALLBACK_HANDLE_RET \
   if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
     ((float *)dp)[1] = *(float *)dp;
+
+#elif LJ_TARGET_HEXAGON
+
+#define CALLBACK_HANDLE_GPR \
+  if (n > 1) ngpr = (ngpr + 1u) & ~1u;  /* Align to regpair. */ \
+  if (ngpr + n <= maxgpr) { \
+    sp = &cts->cb.gpr[ngpr]; \
+    ngpr += n; \
+    goto done; \
+  }
+
+#define CALLBACK_HANDLE_REGARG \
+  CALLBACK_HANDLE_GPR \
+  UNUSED(isfp);
+
+#define CALLBACK_HANDLE_RET \
+  if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
+    dp = (uint8_t *)cts->cb.gpr;  /* Float return in low word of R0. */
 
 #else
 #error "Missing calling convention definitions for this architecture"
