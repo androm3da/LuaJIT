@@ -1,0 +1,5154 @@
+|// Low-level VM code for Hexagon CPUs.
+|// Bytecode interpreter, fast functions and helper functions.
+|// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+|// Released under the MIT license. See Copyright Notice in luajit.h
+|
+|.arch hexagon
+|.section code_op, code_sub
+|
+|.actionlist build_actionlist
+|.globals GLOB_
+|.globalnames globnames
+|.externnames extnames
+|
+|// Note: The ragged indentation of the instructions is intentional.
+|//       The starting columns indicate data dependencies.
+|
+|//-----------------------------------------------------------------------
+|
+|// Fixed register assignments for the interpreter.
+|// These must match with lj_target_hexagon.h.
+|
+|.define BASE,		r16	// Lua stack base pointer (callee-save).
+|.define KBASE,		r17	// Constants of current Lua function (or LPC) (callee-save).
+|.define PC,		r18	// Bytecode PC (callee-save).
+|.define DISPATCH,	r19	// Dispatch table pointer (callee-save).
+|.define LREG,		r20	// lua_State pointer (callee-save).
+|.define TMP0,		r21	// Temp register (callee-save).
+|.define TMP1,		r22	// Temp register (callee-save).
+|.define TMP2,		r23	// Temp register (callee-save).
+|
+|// Temps and calling convention registers.
+|.define RA,		r24	// Scratch (callee-save).
+|.define RC,		r25	// Scratch (callee-save).
+|.define RB,		r26	// Scratch (callee-save).
+|.define INS,		r27	// Current instruction (callee-save).
+|.define TMP,		r28	// Generic temp (caller-save).
+|.define OP,		r6	// Scratch for opcode manipulation.
+|
+|// On-trace JIT register (repurposes FP during trace execution).
+|.define JGL,		r30	// global_State + 32768 (callee-save, in RSET_FIXED).
+|
+|// Calling convention.
+|.define CARG1,		r0
+|.define CARG2,		r1
+|.define CARG3,		r2
+|.define CARG4,		r3
+|.define CARG5,		r4
+|.define CARG6,		r5
+|.define CRET1,		r0
+|.define CRET2,		r1
+|
+|.define SP,		r29
+|.define FP,		r30
+|.define LR,		r31
+|
+|// Stack frame layout. Must match with lj_frame.h.
+|// CFRAME layout (from bottom SP to top, 112 bytes total from allocframe(#104)):
+|//   sp+0:   [scratch for JIT exit stub exitno] (8 bytes)
+|//   sp+8:   saved R16-R27, FP, LR (56 bytes, callee-saved regs)
+|//   sp+64:  TMPD / spill area (8 bytes)
+|//   sp+72:  CFRAME_OFS_MULTRES
+|//   sp+76:  CFRAME_OFS_PC
+|//   sp+80:  CFRAME_OFS_L
+|//   sp+84:  CFRAME_OFS_PREV (CFRAME)
+|//   sp+88:  CFRAME_OFS_NRES
+|//   sp+92:  CFRAME_OFS_ERRF
+|//   sp+96:  [gap, 8 bytes]
+|//   sp+104: FP:LR (allocframe save area, 8 bytes)
+|//   sp+112 = old_sp
+|// Note: sp+0 is left as scratch because JIT exit stubs write exitno there.
+|
+|.define CFRAME_SPACE,		#72	// Space for MULTRES..ERRF.
+|.define SAVE_ERRF,		#92(sp)
+|.define SAVE_NRES,		#88(sp)
+|.define SAVE_CFRAME,		#84(sp)
+|.define SAVE_L,		#80(sp)
+|.define SAVE_PC,		#76(sp)
+|.define SAVE_MULTRES,		#72(sp)
+|.define TMPD,			#64(sp)	// 8-byte temp for doubles (lo word).
+|.define TMPD_HI,		#68(sp)	// 8-byte temp for doubles (hi word).
+|.define TMPDp,			sp
+|
+|// Fixed field offsets (used as: FRAME_PC(reg) expands to #-4(rN)).
+|.define FRAME_FUNC,		#-8
+|.define FRAME_PC,		#-4
+|
+|.macro saveregs
+|  allocframe sp, #104		// Allocate frame: 104+8=112 bytes total.
+|  // sp+0..sp+7 reserved as scratch (JIT exit stubs write exitno here).
+|  // Save callee-saved regs at sp+8..sp+63: R16-R27, FP, LR.
+|  storerd #8(sp), r17:r16
+|  storerd #16(sp), r19:r18
+|  storerd #24(sp), r21:r20
+|  storerd #32(sp), r23:r22
+|  storerd #40(sp), r25:r24
+|  storerd #48(sp), r27:r26
+|  storerd #56(sp), r31:r30	// Save FP, LR.
+|.endmacro
+|
+|.macro restoreregs_ret
+|  // Restore callee-saved regs from sp+8..sp+63.
+|  loadrd r17:r16, #8(sp)
+|  loadrd r19:r18, #16(sp)
+|  loadrd r21:r20, #24(sp)
+|  loadrd r23:r22, #32(sp)
+|  loadrd r25:r24, #40(sp)
+|  loadrd r27:r26, #48(sp)
+|  loadrd r31:r30, #56(sp)	// Restore FP (R30) and LR (R31).
+|  deallocframe r31:r30, fp	// Use FP (R30) as base for deallocframe.
+|  jumpr lr
+|.endmacro
+|
+|// Type definitions. Some of these are only used for documentation.
+|.type L,		lua_State,	LREG
+|.type GL,		global_State
+|.type TVALUE,		TValue
+|.type GCOBJ,		GCobj
+|.type STR,		GCstr
+|.type TAB,		GCtab
+|.type LFUNC,		GCfuncL
+|.type CFUNC,		GCfuncC
+|.type PROTO,		GCproto
+|.type UPVAL,		GCupval
+|.type NODE,		Node
+|.type NARGS8,		int
+|.type TRACE,		GCtrace
+|.type SBUF,		SBuf
+|
+|//-----------------------------------------------------------------------
+|
+|// Indexed load/store macros (Hexagon has no reg+reg addressing in DynASM).
+|.macro load_idx_ri, dst, base, idx
+|  add TMP, base, idx
+|  loadri dst, #0(TMP)
+|.endmacro
+|
+|.macro load_idx_rd, dst, base, idx
+|  add TMP, base, idx
+|  loadrd dst, #0(TMP)
+|.endmacro
+|
+|.macro store_idx_ri, base, idx, src
+|  add TMP, base, idx
+|  storeri #0(TMP), src
+|.endmacro
+|
+|.macro store_idx_rd, base, idx, src
+|  add TMP, base, idx
+|  storerd #0(TMP), src
+|.endmacro
+|
+|// Trap for not-yet-implemented parts.
+|.macro NYI
+|  jump ->vm_NYI
+|.endmacro
+|
+|//-----------------------------------------------------------------------
+|
+|// Instruction decoding.
+|// Bytecode format (little-endian 32-bit):
+|//   [7:0]=OP  [15:8]=A  [23:16]=C/D_lo  [31:24]=B/D_hi
+|// Extract fields from instruction VALUE (register) using shift/mask.
+|
+|.macro decode_OP, dst, ins
+|  andir dst, ins, #255		// OP = ins & 0xFF.
+|.endmacro
+|
+|.macro decode_A, dst, ins
+|  lsri dst, ins, #8
+|  andir dst, dst, #255		// A = (ins >> 8) & 0xFF.
+|.endmacro
+|
+|.macro decode_B, dst, ins
+|  lsri dst, ins, #24		// B = ins >> 24 (top 8 bits, zero-extended).
+|.endmacro
+|
+|.macro decode_C, dst, ins
+|  lsri dst, ins, #16
+|  andir dst, dst, #255		// C = (ins >> 16) & 0xFF.
+|.endmacro
+|
+|.macro decode_D, dst, ins
+|  lsri dst, ins, #16		// D = ins >> 16 (upper 16 bits).
+|.endmacro
+|
+|.macro decode_RA8, dst, ins
+|  lsri dst, ins, #8
+|  andir dst, dst, #255
+|  asli dst, dst, #3		// RA8 = A * 8.
+|.endmacro
+|
+|.macro decode_RB8, dst, ins
+|  lsri dst, ins, #24
+|  asli dst, dst, #3		// RB8 = B * 8.
+|.endmacro
+|
+|.macro decode_RC8, dst, ins
+|  lsri dst, ins, #16
+|  andir dst, dst, #255
+|  asli dst, dst, #3		// RC8 = C * 8.
+|.endmacro
+|
+|.macro decode_RD, dst, ins
+|  lsri dst, ins, #16		// RD = ins >> 16 (upper 16 bits).
+|.endmacro
+|
+|// Instruction fetch and dispatch.
+|.macro ins_NEXT1
+|  // Placeholder (opcode decoded in ins_NEXT3 from INS).
+|.endmacro
+|
+|.macro ins_NEXT2
+|  loadri INS, #0(PC)		// Load full instruction.
+|  addi PC, PC, #4		// Advance PC.
+|.endmacro
+|
+|.macro ins_NEXT3
+|  decode_OP TMP, INS		// Re-extract opcode from INS.
+|  asli TMP0, TMP, #2		// TMP0 = opcode * 4.
+|  add TMP0, DISPATCH, TMP0	// TMP0 = &DISPATCH[opcode].
+|  loadri TMP0, #0(TMP0)	// Load handler address.
+|  decode_RA8 RA, INS
+|  decode_RD RC, INS
+|  jumpr TMP0			// Jump to handler.
+|.endmacro
+|
+|.macro ins_NEXT
+|  ins_NEXT1
+|  ins_NEXT2
+|  ins_NEXT3
+|.endmacro
+|
+|// Instruction footer.
+|.if 1
+|  // Replicated dispatch.
+|  .define ins_next, ins_NEXT
+|  .define ins_next_, ins_NEXT
+|  .define ins_next1, ins_NEXT1
+|  .define ins_next2, ins_NEXT2
+|  .define ins_next3, ins_NEXT3
+|.else
+|  // Common dispatch.
+|  .macro ins_next
+|    jump ->ins_next
+|  .endmacro
+|  .macro ins_next1
+|  .endmacro
+|  .macro ins_next2
+|  .endmacro
+|  .macro ins_next3
+|    jump ->ins_next
+|  .endmacro
+|  .macro ins_next_
+|  ->ins_next:
+|    ins_NEXT
+|  .endmacro
+|.endif
+|
+|// Call dispatch and decode.
+|.macro ins_callt
+|  // BASE = new base, CARG3 = LFUNC, RC = nargs*8, FRAME_PC(BASE) = PC
+|  loadri PC, LFUNC:CARG3->pc
+|  loadrub TMP, #0(PC)
+|  loadri INS, #0(PC)
+|  addi PC, PC, #4
+|  asli TMP0, TMP, #2		// TMP0 = opcode * 4.
+|  add TMP0, DISPATCH, TMP0
+|  loadri TMP0, #0(TMP0)
+|  decode_RA8 RA, INS
+|  add RA, RA, BASE
+|  jumpr TMP0
+|.endmacro
+|
+|.macro ins_call
+|  // BASE = new base, CARG3 = LFUNC, RC = nargs*8, PC = caller PC
+|  storeri FRAME_PC(BASE), PC
+|  ins_callt
+|.endmacro
+|
+|//-----------------------------------------------------------------------
+|
+|// Type checks.
+|// checktp adds ~LJ_T* to reg and checks == -1.
+|// Since ~LJ_T* = ~(~n) = n, we have: reg + n == -1 iff reg == -(n+1) == ~n == LJ_T*.
+|.macro checktp, reg, tp
+|  addi TMP, reg, #tp
+|  cmpeqi p0, TMP, #-1
+|.endmacro
+|
+|.macro checkstr, reg, target
+|  checktp reg, ~LJ_TSTR
+|  jumpf p0, target
+|.endmacro
+|
+|.macro checktab, reg, target
+|  checktp reg, ~LJ_TTAB
+|  jumpf p0, target
+|.endmacro
+|
+|.macro checkfunc, reg, target
+|  checktp reg, ~LJ_TFUNC
+|  jumpf p0, target
+|.endmacro
+|
+|.macro checkint, reg, target
+|  tfrsi TMP, #LJ_TISNUM
+|  cmpeq p0, reg, TMP
+|  jumpf p0, target
+|.endmacro
+|
+|.macro checknum, reg, target
+|  // Unsigned comparison: non-number types have itype > LJ_TISNUM (unsigned).
+|  tfrsi TMP, #LJ_TISNUM
+|  cmpgtu p0, reg, TMP
+|  jumpt p0, target
+|.endmacro
+|
+|
+|// Dispatches and global state access.
+
+#define DISPATCH_GL(field)	(GG_DISP2G + (int)offsetof(global_State, field))
+#define DISPATCH_J(field)	(GG_DISP2J + (int)offsetof(jit_State, field))
+#define PC2PROTO(field)		((int)offsetof(GCproto, field)-(int)sizeof(GCproto))
+#define NODE_SIZEOF		((int)sizeof(Node))
+#define NODE_KEY_OFS		((int)offsetof(Node, key))
+
+|// Load a byte from global_State via DISPATCH. Byte loads have limited
+|// immediate range (11 signed bits = +-1024), but DISPATCH_GL offsets can
+|// be larger with JIT enabled. Use addi (16-bit range) + loadrub #0.
+|.macro loadub_gl, dst, field
+|  addi dst, DISPATCH, #DISPATCH_GL(field)
+|  loadrub dst, #0(dst)
+|.endmacro
+|
+
+|// Hotcount handling.
+|.macro hotcheck, delta
+|  lsri TMP0, PC, #1
+|  andir TMP0, TMP0, #126
+|  addi TMP1, DISPATCH, #GG_DISP2HOT
+|  add TMP0, TMP0, TMP1
+|  loadruh TMP1, #0(TMP0)
+|  addi TMP1, TMP1, #-delta
+|  storerh #0(TMP0), TMP1
+|  cmpgti p0, TMP1, #0
+|.endmacro
+|
+|.macro hotloop
+|  hotcheck HOTCOUNT_LOOP
+|  jumpf p0, ->vm_hotloop
+|.endmacro
+|
+|.macro hotcall
+|  hotcheck HOTCOUNT_CALL
+|  jumpf p0, ->vm_hotcall
+|.endmacro
+|
+|// Set current VM state.
+|.macro mv_vmstate, reg, st
+|  tfrsi reg, #~LJ_VMST_..st
+|.endmacro
+|
+|.macro st_vmstate, reg
+|  storeri DISPATCH_GL(vmstate)(DISPATCH), reg
+|.endmacro
+|
+|// Barrier handling.
+|.macro barrierback, tab, mark, tmp
+|  loadri tmp, DISPATCH_GL(gc.grayagain)(DISPATCH)
+|  andir mark, mark, #~LJ_GC_BLACK	// Clear black bit (bic equivalent).
+|  storeri DISPATCH_GL(gc.grayagain)(DISPATCH), tab
+|  storerb tab->marked, mark
+|  storeri tab->gclist, tmp
+|.endmacro
+|
+|//-----------------------------------------------------------------------
+
+#if !LJ_DUALNUM
+#error "Only dual-number mode supported for Hexagon target"
+#endif
+
+/* Generate subroutines used by opcodes and other parts of the VM. */
+/* The .code_sub section should be last to help static branch prediction. */
+static void build_subroutines(BuildCtx *ctx)
+{
+  |.code_sub
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Return handling ----------------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_returnp:
+  |  // See vm_return. Also: RB = previous base.
+  |  andir TMP, PC, #FRAME_P
+  |  cmpeqi p0, TMP, #0
+  |  jumpt p0, ->cont_dispatch
+  |
+  |  // Return from pcall or xpcall fast func.
+  |  loadri PC, FRAME_PC(RB)
+  |  tfrsi CARG2, #LJ_TTRUE
+  |  tfr BASE, RB
+  |  storeri FRAME_PC(RA), CARG2	// Prepend true to results.
+  |  addi RA, RA, #-8
+  |
+  |->vm_returnc:
+  |  addi RC, RC, #8		// RC = (nresults+1)*8.
+  |  tfrsi CRET1, #LUA_YIELD
+  |  cmpeqi p0, RC, #0
+  |  jumpt p0, ->vm_unwind_c_eh
+  |  storeri SAVE_MULTRES, RC
+  |  andir CARG1, PC, #FRAME_TYPE
+  |  cmpeqi p0, CARG1, #0
+  |  jumpt p0, ->BC_RET_Z		// Handle regular return to Lua.
+  |
+  |->vm_return:
+  |  // BASE = base, RA = resultptr, RC/MULTRES = (nresults+1)*8, PC = return
+  |  // CARG1 = PC & FRAME_TYPE
+  |  andir RB, PC, #~FRAME_TYPEP	// RB = PC & ~FRAME_TYPEP (frame delta).
+  |  tfrsi TMP, #FRAME_C
+  |  cmpeq p0, CARG1, TMP
+  |  sub RB, BASE, RB		// RB = previous base.
+  |  jumpf p0, ->vm_returnp
+  |
+  |  storeri L->base, RB
+  |  loadri KBASE, SAVE_NRES
+  |  mv_vmstate CARG4, C
+  |  addi BASE, BASE, #-8
+  |  addi CARG3, RC, #-8
+  |  asli KBASE, KBASE, #3	// KBASE = (nresults_wanted+1)*8
+  |  st_vmstate CARG4
+  |  cmpeqi p0, CARG3, #0
+  |  jumpt p0, >2
+  |1:
+  |  addi CARG3, CARG3, #-8
+  |  loadrd CARG2:CARG1, #0(RA)
+  |  addi RA, RA, #8
+  |  storerd #0(BASE), CARG2:CARG1
+  |  addi BASE, BASE, #8
+  |  cmpgti p0, CARG3, #0
+  |  jumpt p0, <1
+  |2:
+  |  cmpeq p0, KBASE, RC	// More/less results wanted?
+  |  jumpf p0, >6
+  |3:
+  |  storeri L->top, BASE	// Store new top.
+  |
+  |->vm_leave_cp:
+  |  loadri RC, SAVE_CFRAME	// Restore previous C frame.
+  |  tfrsi CRET1, #0		// Ok return status for vm_pcall.
+  |  storeri L->cframe, RC
+  |
+  |->vm_leave_unw:
+  |  restoreregs_ret
+  |
+  |6:
+  |  cmpgt p0, KBASE, RC	// Less results wanted?
+  |  jumpf p0, >7
+  |  // More results wanted. Check stack size and fill up results with nil.
+  |  loadri CARG3, L->maxstack
+  |  tfrsi CARG2, #LJ_TNIL
+  |  cmpgtu p0, BASE, CARG3
+  |  jumpt p0, >8
+  |  storeri #4(BASE), CARG2
+  |  addi RC, RC, #8
+  |  addi BASE, BASE, #8
+  |  jump <2
+  |
+  |7:  // Less results wanted.
+  |  sub CARG1, RC, KBASE
+  |  cmpeqi p0, KBASE, #0	// LUA_MULTRET+1 case?
+  |  jumpt p0, >9		// If MULTRET (KBASE==0), keep current top.
+  |  sub BASE, BASE, CARG1	// Otherwise shrink top.
+  |9:
+  |  jump <3
+  |
+  |8:  // Corner case: need to grow stack for filling up results.
+  |  storeri L->top, BASE	// Save current top held in BASE.
+  |  lsri CARG2, KBASE, #3
+  |  tfr CARG1, L
+  |  call extern lj_state_growstack	// (lua_State *L, int n)
+  |  loadri BASE, L->top	// Need the (realloced) L->top in BASE.
+  |  jump <2
+  |
+  |->vm_unwind_c:		// Unwind C stack, return from vm_pcall.
+  |  // (void *cframe, int errcode)
+  |  tfr sp, CARG1
+  |  tfr CRET1, CARG2
+  |->vm_unwind_c_eh:		// Landing pad for external unwinder.
+  |  loadri L, SAVE_L
+  |  mv_vmstate CARG4, C
+  |  loadri GL:CARG3, L->glref
+  |  storeri GL:CARG3->vmstate, CARG4
+  |  jump ->vm_leave_unw
+  |
+  |->vm_unwind_ff:		// Unwind C stack, return from ff pcall.
+  |  // (void *cframe)
+  |  andir CARG1, CARG1, #-8		// cframe_raw: clear flag bits, ensure 8-byte alignment.
+  |  tfr sp, CARG1
+  |->vm_unwind_ff_eh:		// Landing pad for external unwinder.
+  |  loadri L, SAVE_L
+  |  tfrsi TMP, #255
+  |  tfrsi RC, #16		// 2 results: false + error message.
+  |  asli TMP, TMP, #3		// TMP = 255*8.
+  |  loadri BASE, L->base
+  |  loadri DISPATCH, L->glref	// Setup pointer to dispatch table.
+  |  tfrsi CARG1, #LJ_TFALSE
+  |  addi RA, BASE, #-8	// Results start at BASE-8.
+  |  loadri PC, FRAME_PC(BASE)	// Fetch PC of previous frame.
+  |  addi DISPATCH, DISPATCH, #GG_G2DISP
+  |  mv_vmstate CARG2, INTERP
+  |  storeri #-4(BASE), CARG1	// Prepend false to error message.
+  |  st_vmstate CARG2
+  |  jump ->vm_returnc
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Grow stack for calls -----------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_growstack_c:		// Grow stack for C function.
+  |  // CARG1 = L
+  |  tfrsi CARG2, #LUA_MINSTACK
+  |  jump >2
+  |
+  |->vm_growstack_l:		// Grow stack for Lua function.
+  |  // BASE = new base, RA = BASE+framesize*8, RC = nargs*8, PC = first PC
+  |  add RC, BASE, RC
+  |  sub RA, RA, BASE
+  |  tfr CARG1, L
+  |  storeri L->base, BASE
+  |  addi PC, PC, #4		// Must point after first instruction.
+  |  storeri L->top, RC
+  |  lsri CARG2, RA, #3
+  |2:
+  |  // L->base = new base, L->top = top
+  |  storeri SAVE_PC, PC
+  |  call extern lj_state_growstack	// (lua_State *L, int n)
+  |  loadri BASE, L->base
+  |  loadri RC, L->top
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)
+  |  sub NARGS8:RC, RC, BASE
+  |  // BASE = new base, RB = LFUNC/CFUNC, RC = nargs*8, FRAME_PC(BASE) = PC
+  |  ins_callt			// Just retry the call.
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Entry points into the assembler VM ---------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_resume:			// Setup C frame and resume thread.
+  |  // (lua_State *L, TValue *base, int nres1 = 0, ptrdiff_t ef = 0)
+  |  saveregs
+  |  tfr L, CARG1
+  |  loadri DISPATCH, L:CARG1->glref	// Setup pointer to dispatch table.
+  |  tfr BASE, CARG2
+  |  addi DISPATCH, DISPATCH, #GG_G2DISP
+  |  storeri SAVE_L, L
+  |  tfrsi PC, #FRAME_CP
+  |  storeri SAVE_NRES, CARG3
+  |  addi CARG2, sp, #CFRAME_RESUME
+  |  loadrub CARG1, L->status
+  |  storeri SAVE_ERRF, CARG3
+  |  storeri SAVE_PC, L		// Any value outside of bytecode is ok.
+  |  storeri SAVE_CFRAME, CARG3
+  |  cmpeqi p0, CARG1, #0
+  |  storeri L->cframe, CARG2
+  |  jumpt p0, >3
+  |
+  |  // Resume after yield (like a return).
+  |  tfr RA, BASE
+  |  loadri BASE, L->base
+  |  loadri CARG1, L->top
+  |  tfrsi TMP, #255
+  |  storerb L->status, CARG3
+  |  sub RC, CARG1, BASE
+  |  loadri PC, FRAME_PC(BASE)
+  |  asli TMP, TMP, #3		// TMP = 255*8.
+  |  mv_vmstate CARG2, INTERP
+  |  addi RC, RC, #8
+  |  andir CARG1, PC, #FRAME_TYPE
+  |  st_vmstate CARG2
+  |  storeri SAVE_MULTRES, RC
+  |  cmpeqi p0, CARG1, #0
+  |  jumpt p0, ->BC_RET_Z
+  |  jump ->vm_return
+  |
+  |->vm_pcall:			// Setup protected C frame and enter VM.
+  |  // (lua_State *L, TValue *base, int nres1, ptrdiff_t ef)
+  |  saveregs
+  |  tfrsi PC, #FRAME_CP
+  |  storeri SAVE_ERRF, CARG4
+  |  jump >1
+  |
+  |->vm_call:			// Setup C frame and enter VM.
+  |  // (lua_State *L, TValue *base, int nres1)
+  |  saveregs
+  |  tfrsi PC, #FRAME_C
+  |
+  |1:  // Entry point for vm_pcall above (PC = ftype).
+  |  loadri RC, L:CARG1->cframe
+  |  storeri SAVE_NRES, CARG3
+  |  tfr L, CARG1
+  |  storeri SAVE_L, CARG1
+  |  loadri DISPATCH, L->glref	// Setup pointer to dispatch table.
+  |  tfr BASE, CARG2
+  |  storeri SAVE_PC, CARG1	// Any value outside of bytecode is ok.
+  |  storeri SAVE_CFRAME, RC
+  |  addi DISPATCH, DISPATCH, #GG_G2DISP
+  |  storeri L->cframe, sp	// Add our C frame to cframe chain.
+  |
+  |3:  // Entry point for vm_cpcall/vm_resume (BASE = base, PC = ftype).
+  |  loadri RB, L->base		// RB = old base (for vmeta_call).
+  |  loadri CARG1, L->top
+  |  tfrsi TMP, #255
+  |  add PC, PC, BASE
+  |  asli TMP, TMP, #3		// TMP = 255*8.
+  |  sub PC, PC, RB		// PC = frame delta + frame type
+  |  mv_vmstate CARG2, INTERP
+  |  sub NARGS8:RC, CARG1, BASE
+  |  st_vmstate CARG2
+  |
+  |->vm_call_dispatch:
+  |  // RB = old base, BASE = new base, RC = nargs*8, PC = caller PC
+  |  loadrd CARG4:CARG3, FRAME_FUNC(BASE)
+  |  checkfunc CARG4, ->vmeta_call
+  |
+  |->vm_call_dispatch_f:
+  |  ins_call
+  |  // BASE = new base, CARG3 = func, RC = nargs*8, PC = caller PC
+  |
+  |->vm_cpcall:			// Setup protected C frame, call C.
+  |  // (lua_State *L, lua_CFunction func, void *ud, lua_CPFunction cp)
+  |  saveregs
+  |  tfr L, CARG1
+  |  loadri RA, L:CARG1->stack
+  |  storeri SAVE_L, CARG1
+  |  loadri DISPATCH, L->glref	// Setup pointer to dispatch table.
+  |  loadri RB, L->top
+  |  storeri SAVE_PC, CARG1	// Any value outside of bytecode is ok.
+  |  loadri RC, L->cframe
+  |  addi DISPATCH, DISPATCH, #GG_G2DISP
+  |  sub RA, RA, RB		// Compute -savestack(L, L->top).
+  |  tfrsi RB, #0
+  |  storeri SAVE_NRES, RA	// Neg. delta means cframe w/o frame.
+  |  storeri SAVE_ERRF, RB	// No error function.
+  |  storeri SAVE_CFRAME, RC
+  |  storeri L->cframe, sp	// Add our C frame to cframe chain.
+  |  callr CARG4			// (lua_State *L, lua_CFunction func, void *ud)
+  |  tfr BASE, CRET1
+  |  tfrsi PC, #FRAME_CP
+  |  cmpgti p0, BASE, #0
+  |  jumpt p0, <3		// Else continue with the call.
+  |  jump ->vm_leave_cp	// No base? Just remove C frame.
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Metamethod handling ------------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |//-- Continuation dispatch ----------------------------------------------
+  |
+  |->cont_dispatch:
+  |  // BASE = meta base, RA = resultptr, RC = (nresults+1)*8
+  |  loadri LFUNC:CARG3, FRAME_FUNC(RB)
+  |  loadri CARG1, #-16(BASE)	// Get continuation.
+  |  tfr CARG4, BASE
+  |  tfr BASE, RB		// Restore caller BASE.
+  |.if FFI
+  |  cmpgtui p0, CARG1, #1
+  |.endif
+  |  loadri PC, #-12(CARG4)	// Restore PC from [cont|PC].
+  |  tfrsi INS, #LJ_TNIL
+  |  add CARG2, RA, RC
+  |  storeri #-4(CARG2), INS	// Ensure one valid arg.
+  |.if FFI
+  |  jumpf p0, >1
+  |.endif
+  |  loadri CARG3, LFUNC:CARG3->pc
+  |  loadri KBASE, PC2PROTO(k)(CARG3)
+  |  // BASE = base, RA = resultptr, CARG4 = meta base
+  |  jumpr CARG1
+  |
+  |.if FFI
+  |1:
+  |  cmpeqi p0, CARG1, #1
+  |  jumpt p0, ->cont_ffi_callback	// cont = 1: return from FFI callback.
+  |  // cont = 0: tailcall from C function.
+  |  addi CARG4, CARG4, #-16
+  |  sub RC, CARG4, BASE
+  |  jump ->vm_call_tail
+  |.endif
+  |
+  |->cont_cat:			// RA = resultptr, CARG4 = meta base
+  |  loadri INS, #-4(PC)
+  |  addi CARG2, CARG4, #-16
+  |  loadrd CARG4:CARG3, #0(RA)
+  |  storeri L->base, BASE
+  |  decode_RB8 RC, INS
+  |  decode_RA8 RA, INS
+  |  add CARG1, BASE, RC
+  |  sub CARG1, CARG2, CARG1
+  |  cmpeqi p0, CARG1, #0
+  |  jumpt p0, >1
+  |  storerd #0(CARG2), CARG4:CARG3
+  |  tfr CARG3, CARG1
+  |  jump ->BC_CAT_Z
+  |1:
+  |  store_idx_rd BASE, RA, CARG4:CARG3
+  |  jump ->cont_nop
+  |
+  |//-- Table indexing metamethods -----------------------------------------
+  |
+  |->vmeta_tgets1:
+  |  add CARG2, BASE, RB
+  |  jump >2
+  |
+  |->vmeta_tgets:
+  |  addi CARG2, DISPATCH, #DISPATCH_GL(tmptv)
+  |  tfrsi CARG4, #LJ_TTAB
+  |  storeri #0(CARG2), TAB:RB
+  |  storeri #4(CARG2), CARG4
+  |2:
+  |  tfrsi CARG4, #LJ_TSTR
+  |  storeri #64(TMPDp), STR:RC
+  |  storeri #68(TMPDp), CARG4
+  |  addi CARG3, TMPDp, #64
+  |  jump >1
+  |
+  |->vmeta_tgetb:		// RC = index
+  |  decode_RB8 RB, INS
+  |  storeri #64(TMPDp), RC
+  |  tfrsi CARG4, #LJ_TISNUM
+  |  add CARG2, BASE, RB
+  |  storeri #68(TMPDp), CARG4
+  |  addi CARG3, TMPDp, #64
+  |  jump >1
+  |
+  |->vmeta_tgetv:
+  |  add CARG2, BASE, RB
+  |  add CARG3, BASE, RC
+  |1:
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC
+  |  call extern lj_meta_tget	// (lua_State *L, TValue *o, TValue *k)
+  |  // Returns TValue * (finished) or NULL (metamethod).
+  |  loadri BASE, L->base
+  |  cmpeqi p0, CRET1, #0
+  |  jumpt p0, >3
+  |  loadrd CARG4:CARG3, #0(CRET1)
+  |  ins_next1
+  |  ins_next2
+  |  store_idx_rd BASE, RA, CARG4:CARG3
+  |  ins_next3
+  |
+  |3:  // Call __index metamethod.
+  |  // BASE = base, L->top = new base, stack = cont/func/t/k
+  |  tfrsi CARG1, #FRAME_CONT
+  |  sub CARG1, CARG1, BASE
+  |  loadri BASE, L->top
+  |  tfrsi NARGS8:RC, #16	// 2 args for func(t, k).
+  |  storeri #-12(BASE), PC	// [cont|PC]
+  |  add PC, CARG1, BASE
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)  // Guaranteed to be a function here.
+  |  jump ->vm_call_dispatch_f
+  |
+  |//-----------------------------------------------------------------------
+  |
+  |->vmeta_tsets1:
+  |  add CARG2, BASE, RB
+  |  jump >2
+  |
+  |->vmeta_tsets:
+  |  addi CARG2, DISPATCH, #DISPATCH_GL(tmptv)
+  |  tfrsi CARG4, #LJ_TTAB
+  |  storeri #0(CARG2), TAB:RB
+  |  storeri #4(CARG2), CARG4
+  |2:
+  |  tfrsi CARG4, #LJ_TSTR
+  |  storeri #64(TMPDp), STR:RC
+  |  storeri #68(TMPDp), CARG4
+  |  addi CARG3, TMPDp, #64
+  |  jump >1
+  |
+  |->vmeta_tsetb:		// RC = index
+  |  decode_RB8 RB, INS
+  |  storeri #64(TMPDp), RC
+  |  tfrsi CARG4, #LJ_TISNUM
+  |  add CARG2, BASE, RB
+  |  storeri #68(TMPDp), CARG4
+  |  addi CARG3, TMPDp, #64
+  |  jump >1
+  |
+  |->vmeta_tsetv:
+  |  add CARG2, BASE, RB
+  |  add CARG3, BASE, RC
+  |1:
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC
+  |  call extern lj_meta_tset	// (lua_State *L, TValue *o, TValue *k)
+  |  // Returns TValue * (finished) or NULL (metamethod).
+  |  loadri BASE, L->base
+  |  cmpeqi p0, CRET1, #0
+  |  load_idx_rd CARG4:CARG3, BASE, RA
+  |  jumpt p0, >3
+  |  ins_next1
+  |  // NOBARRIER: lj_meta_tset ensures the table is not black.
+  |  storerd #0(CRET1), CARG4:CARG3
+  |  ins_next2
+  |  ins_next3
+  |
+  |3:  // Call __newindex metamethod.
+  |  // BASE = base, L->top = new base, stack = cont/func/t/k/(v)
+  |  tfrsi CARG1, #FRAME_CONT
+  |  sub CARG1, CARG1, BASE
+  |  loadri BASE, L->top
+  |  tfrsi NARGS8:RC, #24	// 3 args for func(t, k, v).
+  |  storerd #16(BASE), CARG4:CARG3	// Copy value to third argument.
+  |  storeri #-12(BASE), PC	// [cont|PC]
+  |  add PC, CARG1, BASE
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)  // Guaranteed to be a function here.
+  |  jump ->vm_call_dispatch_f
+  |
+  |//-- Comparison metamethods ---------------------------------------------
+  |
+  |->vmeta_comp:
+  |  tfr CARG1, L
+  |  addi PC, PC, #-4
+  |  tfr CARG2, RA
+  |  storeri L->base, BASE
+  |  tfr CARG3, RC
+  |  storeri SAVE_PC, PC
+  |  decode_OP CARG4, INS
+  |  call extern lj_meta_comp  // (lua_State *L, TValue *o1, *o2, int op)
+  |  // Returns 0/1 or TValue * (metamethod).
+  |3:
+  |  loadri BASE, L->base
+  |  cmpgtui p0, CRET1, #1
+  |  jumpt p0, ->vmeta_binop
+  |4:
+  |  loadruh RB, #2(PC)
+  |  addi PC, PC, #4
+  |  cmpeqi p0, CRET1, #0
+  |  jumpt p0, ->cont_nop
+  |  addi RB, RB, #-0x8000
+  |  asli TMP, RB, #2
+  |  add PC, PC, TMP
+  |->cont_nop:
+  |  ins_next
+  |
+  |->cont_ra:			// RA = resultptr
+  |  loadri INS, #-4(PC)
+  |  loadrd CARG2:CARG1, #0(RA)
+  |  decode_RA8 CARG3, INS
+  |  store_idx_rd BASE, CARG3, CARG2:CARG1
+  |  jump ->cont_nop
+  |
+  |->cont_condt:		// RA = resultptr
+  |  // Take branch if result is truthy (not nil and not false).
+  |  loadri CARG2, #4(RA)
+  |  addi TMP, CARG2, #2		// false(0xFFFFFFFE)+2=0, nil(0xFFFFFFFF)+2=1
+  |  loadruh RB, #2(PC)
+  |  addi PC, PC, #4
+  |  cmpgtui p0, TMP, #1		// p0 = truthy (anything else > 1)
+  |  jumpf p0, ->cont_nop		// Falsy -> don't take branch.
+  |  addi RB, RB, #-0x8000
+  |  asli TMP, RB, #2
+  |  add PC, PC, TMP
+  |  jump ->cont_nop
+  |
+  |->cont_condf:		// RA = resultptr
+  |  // Take branch if result is falsy (nil or false).
+  |  loadri CARG2, #4(RA)
+  |  addi TMP, CARG2, #2		// false(0xFFFFFFFE)+2=0, nil(0xFFFFFFFF)+2=1
+  |  loadruh RB, #2(PC)
+  |  addi PC, PC, #4
+  |  cmpgtui p0, TMP, #1		// p0 = truthy
+  |  jumpt p0, ->cont_nop		// Truthy -> don't take branch.
+  |  addi RB, RB, #-0x8000
+  |  asli TMP, RB, #2
+  |  add PC, PC, TMP
+  |  jump ->cont_nop
+  |
+  |->vmeta_equal:
+  |  // CARG2, CARG3, CARG4 are already set by BC_ISEQV/BC_ISNEV.
+  |  addi PC, PC, #-4
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC
+  |  call extern lj_meta_equal  // (lua_State *L, GCobj *o1, *o2, int ne)
+  |  // Returns 0/1 or TValue * (metamethod).
+  |  jump <3
+  |
+  |->vmeta_equal_cd:
+  |.if FFI
+  |  addi PC, PC, #-4
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  tfr CARG2, INS
+  |  storeri SAVE_PC, PC
+  |  call extern lj_meta_equal_cd	// (lua_State *L, BCIns op)
+  |  // Returns 0/1 or TValue * (metamethod).
+  |  jump <3
+  |.endif
+  |
+  |
+  |//-- Arithmetic metamethods ---------------------------------------------
+  |
+  |->vmeta_arith_vn:
+  |  decode_RB8 RB, INS
+  |  decode_RC8 RC, INS
+  |  add CARG3, BASE, RB
+  |  add CARG4, KBASE, RC
+  |  jump >1
+  |
+  |->vmeta_arith_nv:
+  |  decode_RB8 RB, INS
+  |  decode_RC8 RC, INS
+  |  add CARG4, BASE, RB
+  |  add CARG3, KBASE, RC
+  |  jump >1
+  |
+  |->vmeta_unm:
+  |  loadri INS, #-8(PC)
+  |  addi PC, PC, #-4
+  |  add CARG3, BASE, RC
+  |  add CARG4, BASE, RC
+  |  jump >1
+  |
+  |->vmeta_arith_vv:
+  |  decode_RB8 RB, INS
+  |  decode_RC8 RC, INS
+  |  add CARG3, BASE, RB
+  |  add CARG4, BASE, RC
+  |1:
+  |  decode_OP TMP, INS
+  |  add CARG2, BASE, RA
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC
+  |  tfr CARG5, TMP		// ARG5 (Hexagon passes arg5 in R4, not on stack)
+  |  call extern lj_meta_arith  // (lua_State *L, TValue *ra,*rb,*rc, BCReg op)
+  |  // Returns NULL (finished) or TValue * (metamethod).
+  |  loadri BASE, L->base
+  |  cmpeqi p0, CRET1, #0
+  |  jumpt p0, ->cont_nop
+  |
+  |  // Call metamethod for binary op.
+  |->vmeta_binop:
+  |  // BASE = old base, CRET1 = new base, stack = cont/func/o1/o2
+  |  sub CARG2, CRET1, BASE
+  |  storeri #-12(CRET1), PC	// [cont|PC]
+  |  addi PC, CARG2, #FRAME_CONT
+  |  tfr BASE, CRET1
+  |  tfrsi NARGS8:RC, #16	// 2 args for func(o1, o2).
+  |  jump ->vm_call_dispatch
+  |
+  |->vmeta_len:
+  |  add CARG2, BASE, RC
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC
+  |  call extern lj_meta_len	// (lua_State *L, TValue *o)
+  |  // Returns NULL (retry) or TValue * (metamethod base).
+  |  loadri BASE, L->base
+  |.if LJ_52
+  |  cmpeqi p0, CRET1, #0
+  |  jumpf p0, ->vmeta_binop	// Binop call for compatibility.
+  |  add CARG1, BASE, RC
+  |  loadri CARG1, #0(CARG1)
+  |  jump ->BC_LEN_Z
+  |.else
+  |  jump ->vmeta_binop		// Binop call for compatibility.
+  |.endif
+  |
+  |//-- Call metamethod ----------------------------------------------------
+  |
+  |->vmeta_call:			// Resolve and call __call metamethod.
+  |  // RB = old base, BASE = new base, RC = nargs*8
+  |  tfr CARG1, L
+  |  storeri L->base, RB	// This is the callers base!
+  |  addi CARG2, BASE, #-8
+  |  storeri SAVE_PC, PC
+  |  add CARG3, BASE, NARGS8:RC
+  |  tfr RA, BASE
+  |  call extern lj_meta_call	// (lua_State *L, TValue *func, TValue *top)
+  |  tfr BASE, RA
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)  // Guaranteed to be a function here.
+  |  addi NARGS8:RC, NARGS8:RC, #8	// Got one more argument now.
+  |  ins_call
+  |
+  |->vmeta_callt:		// Resolve __call for BC_CALLT.
+  |  // BASE = old base, RA = new base, RC = nargs*8
+  |  tfr CARG1, L
+  |  storeri L->base, BASE
+  |  addi CARG2, RA, #-8
+  |  storeri SAVE_PC, PC
+  |  add CARG3, RA, NARGS8:RC
+  |  call extern lj_meta_call	// (lua_State *L, TValue *func, TValue *top)
+  |  loadri BASE, L->base
+  |  loadri LFUNC:CARG3, FRAME_FUNC(RA)  // Guaranteed to be a function here.
+  |  loadri PC, FRAME_PC(BASE)
+  |  addi NARGS8:RC, NARGS8:RC, #8	// Got one more argument now.
+  |  jump ->BC_CALLT2_Z
+  |
+  |//-- Argument coercion for 'for' statement ------------------------------
+  |
+  |->vmeta_for:
+  |  tfr CARG1, L
+  |  storeri L->base, BASE
+  |  tfr CARG2, RA
+  |  storeri SAVE_PC, PC
+  |  call extern lj_meta_for	// (lua_State *L, TValue *base)
+  |  loadri BASE, L->base
+  |.if JIT
+  |  loadrub TMP, #-4(PC)
+  |.endif
+  |  loadri INS, #-4(PC)
+  |.if JIT
+  |  tfrsi TMP0, #BC_JFORI
+  |  cmpeq p0, TMP, TMP0
+  |.endif
+  |  decode_RA8 RA, INS
+  |  decode_RD RC, INS
+  |.if JIT
+  |  jumpt p0, =>BC_JFORI
+  |.endif
+  |  jump =>BC_FORI
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Fast functions -----------------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |.macro .ffunc, name
+  |->ff_ .. name:
+  |.endmacro
+  |
+  |.macro .ffunc_1, name
+  |->ff_ .. name:
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  jumpf p0, ->fff_fallback
+  |.endmacro
+  |
+  |.macro .ffunc_2, name
+  |->ff_ .. name:
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  loadrd CARG4:CARG3, #8(BASE)
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |.endmacro
+  |
+  |.macro .ffunc_n, name
+  |  .ffunc_1 name
+  |  // Only allow pure doubles (itype < LJ_TISNUM unsigned).
+  |  // Reject integers (== LJ_TISNUM) and GC types (> LJ_TISNUM) to match ARM.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpgtu p0, TMP, CARG2			// p0 = float (LJ_TISNUM > itype).
+  |  jumpf p0, ->fff_fallback
+  |.endmacro
+  |
+  |.macro .ffunc_nn, name
+  |  .ffunc_2 name
+  |  checknum CARG2, ->fff_fallback
+  |  checknum CARG4, ->fff_fallback
+  |.endmacro
+  |
+  |// Inlined GC threshold check.
+  |.macro ffgccheck
+  |  loadri CARG1, DISPATCH_GL(gc.total)(DISPATCH)
+  |  loadri CARG2, DISPATCH_GL(gc.threshold)(DISPATCH)
+  |  cmpgtu p0, CARG1, CARG2
+  |  jumpf p0, >9			// Skip GC step if gc.total <= gc.threshold.
+  |  call ->fff_gcstep			// Must use call (not jump) so LR is set
+  |9:					// for the jumpr lr return in fff_gcstep.
+  |.endmacro
+  |
+  |//-- Base library: checks -----------------------------------------------
+  |
+  |.ffunc_1 assert
+  |  // Check if falsy: nil (0xFFFFFFFF) or false (0xFFFFFFFE) have itype > LJ_TTRUE unsigned.
+  |  tfrsi TMP, #LJ_TTRUE
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  loadri PC, FRAME_PC(BASE)
+  |  storerd #-8(BASE), CARG2:CARG1
+  |  tfr RB, BASE
+  |  addi RA, NARGS8:RC, #-8
+  |  addi RC, NARGS8:RC, #8	// Compute (nresults+1)*8.
+  |  cmpeqi p0, RA, #0
+  |  jumpt p0, ->fff_res		// Done if exactly 1 argument.
+  |1:
+  |  loadrd CARG2:CARG1, #8(RB)
+  |  addi RA, RA, #-8
+  |  storerd #0(RB), CARG2:CARG1
+  |  addi RB, RB, #8
+  |  cmpgti p0, RA, #0
+  |  jumpt p0, <1
+  |  jump ->fff_res
+  |
+  |.ffunc type
+  |  loadri CARG2, #4(BASE)
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  jumpf p0, ->fff_fallback
+  |  checknum CARG2, >1
+  |  tfrsi CARG2, #LJ_TISNUM
+  |1:
+  |  addi CARG4, CARG2, #1
+  |  subri CARG4, CARG4, #offsetof(GCfuncC, upvalue)>>3
+  |  asli CARG4, CARG4, #3
+  |  add TMP, CARG3, CARG4
+|  loadrd CARG2:CARG1, #0(TMP)
+  |  jump ->fff_restv
+  |
+  |//-- Base library: getters and setters ---------------------------------
+  |
+  |.ffunc_1 getmetatable
+  |  // Check if table or userdata (both have metatable field at same offset).
+  |  tfrsi TMP, #LJ_TTAB
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >1			// Table → load metatable.
+  |  tfrsi TMP, #LJ_TUDATA
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >1			// Userdata → load metatable.
+  |  // Other types: check for string (has shared metatable), else nil.
+  |  tfrsi TMP, #LJ_TSTR
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfrsi TMP, #LJ_TLIGHTUD
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  // Return nil for other types (number, bool, nil, etc.).
+  |  tfrsi CARG2, #LJ_TNIL
+  |  jump ->fff_restv
+  |1:
+  |  loadri TAB:RB, TAB:CARG1->metatable
+  |  tfrsi CARG2, #LJ_TNIL
+  |  cmpeqi p0, TAB:RB, #0		// metatable == NULL?
+  |  jumpt p0, ->fff_restv		// No metatable → return nil.
+  |  // Has metatable. Look up __metatable field.
+  |  loadri STR:RC, DISPATCH_GL(gcroot[GCROOT_MMNAME+MM_metatable])(DISPATCH)
+  |  loadri CARG3, TAB:RB->hmask
+  |  loadri CARG4, STR:RC->hash
+  |  loadri TMP, TAB:RB->node
+  |  and CARG3, CARG3, CARG4		// idx = str->sid & tab->hmask
+  |  // node = tab->node + idx*24 (sizeof(Node) = 24)
+  |  addi CARG4, CARG3, #0
+  |  asli CARG3, CARG3, #3		// idx*8
+  |  asli CARG4, CARG4, #4		// idx*16
+  |  add CARG3, CARG3, CARG4		// idx*24
+  |  add TMP, TMP, CARG3		// NODE:TMP = tab->node + idx*24
+  |3:  // Hash chain lookup. Expect NOT to find __metatable.
+  |  loadrd CARG4:CARG3, NODE:TMP->key	// Load key type:ptr
+  |  loadrd CARG2:CARG1, NODE:TMP->val	// Load val type:ptr
+  |  tfrsi TMP1, #LJ_TSTR
+  |  cmpeq p0, CARG4, TMP1		// Key is string?
+  |  jumpf p0, >4
+  |  cmpeq p0, CARG3, STR:RC		// Same string as __metatable?
+  |  jumpt p0, >5			// Found!
+  |4:
+  |  loadri TMP, NODE:TMP->next
+  |  cmpeqi p0, TMP, #0
+  |  jumpf p0, <3			// Continue chain.
+  |  // Not found: return metatable itself.
+  |  tfr CARG1, TAB:RB
+  |  tfrsi CARG2, #LJ_TTAB
+  |  jump ->fff_restv
+  |5:  // Found __metatable field.
+  |  tfrsi TMP, #LJ_TNIL
+  |  cmpeq p0, CARG2, TMP		// Is value nil?
+  |  jumpt p0, >6			// Nil → return metatable instead.
+  |  jump ->fff_restv			// Return __metatable value.
+  |6:
+  |  tfr CARG1, TAB:RB
+  |  tfrsi CARG2, #LJ_TTAB
+  |  jump ->fff_restv
+  |
+  |.ffunc_2 setmetatable
+  |  checktab CARG2, ->fff_fallback
+  |  // Fast path: no mt for table yet and not clearing the mt.
+  |  loadri TMP, TAB:CARG1->metatable
+  |  checktp CARG4, ~LJ_TTAB
+  |  jumpf p0, ->fff_fallback
+  |  cmpeqi p0, TMP, #0
+  |  jumpf p0, ->fff_fallback
+  |  storeri TAB:CARG1->metatable, TAB:CARG3
+  |  loadrub TMP, TAB:CARG1->marked
+  |  addi TMP0, TMP, #~LJ_GC_BLACK
+  |  and TMP0, TMP0, TMP
+  |  cmpeqi p0, TMP0, #0
+  |  jumpt p0, >1
+  |  barrierback TAB:CARG1, TMP, TMP0
+  |1:
+  |  loadrd CARG2:CARG1, #0(BASE)	// Reload first arg.
+  |  jump ->fff_restv
+  |
+  |.ffunc rawget
+  |  loadrd CARG4:CARG3, #0(BASE)
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  checktab CARG4, ->fff_fallback
+  |  tfr CARG2, CARG3		// CARG2 = GCtab *.
+  |  tfr CARG1, L		// CARG1 = lua_State *.
+  |  addi CARG3, BASE, #8	// CARG3 = pointer to key TValue.
+  |  call extern lj_tab_get	// (lua_State *L, GCtab *t, cTValue *key)
+  |  // Returns cTValue *.
+  |  loadrd CARG2:CARG1, #0(CRET1)
+  |  jump ->fff_restv
+  |
+  |//-- Base library: conversions ------------------------------------------
+  |
+  |.ffunc tonumber
+  |  // Only handles the number case inline (without a base argument).
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  cmpeqi p0, NARGS8:RC, #8		// Exactly 1 argument? (no base)
+  |  jumpf p0, ->fff_fallback
+  |  checknum CARG2, ->fff_fallback
+  |  jump ->fff_restv
+  |
+  |.ffunc_1 tostring
+  |  checknum CARG2, >7
+  |  // Handle numbers inline, all other types require C call.
+  |1:
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  tfr CARG1, L
+  |  addi CARG2, BASE, #0
+  |  call extern lj_str_fromnumber	// (lua_State *L, cTValue *o)
+  |  // Returns GCstr *.
+  |  tfrsi CARG2, #LJ_TSTR
+  |  jump ->fff_restv
+  |7:
+  |  tfrsi TMP, #LJ_TSTR
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, ->fff_restv		// String? Return it directly.
+  |  jump ->fff_fallback		// All other types: use C fallback.
+  |
+  |//-- Base library: iterators -------------------------------------------
+  |
+  |.ffunc_1 next
+  |  tfrsi CARG4, #LJ_TNIL
+  |  checktab CARG2, ->fff_fallback
+  |  add TMP, BASE, NARGS8:RC
+  |  storeri #4(TMP), CARG4		// Set missing 2nd arg to nil.
+  |  loadri PC, FRAME_PC(BASE)
+  |  tfr CARG2, CARG1			// CARG2 = GCtab *t.
+  |  storeri L->base, BASE		// Add frame since C call can throw.
+  |  tfr CARG1, LREG			// CARG1 = L.
+  |  storeri L->top, BASE		// Dummy frame length is ok.
+  |  addi CARG3, BASE, #8		// CARG3 = &key (2nd arg TValue).
+  |  storeri SAVE_PC, PC
+  |  call extern lj_tab_next		// (lua_State *L, GCtab *t, TValue *key)
+  |  // Returns 1=found, 0=end (or throws on error).
+  |  cmpeqi p0, CRET1, #0
+  |  jumpt p0, >2			// End of traversal.
+  |  // Found: copy results from BASE+8/+16 to BASE-8/+0.
+  |  loadrd CARG2:CARG1, #8(BASE)	// Load key.
+  |  loadrd CARG4:CARG3, #16(BASE)	// Load value.
+  |  storerd #-8(BASE), CARG2:CARG1	// Store key to result slot.
+  |  storerd #0(BASE), CARG4:CARG3	// Store value to result slot.
+  |  tfrsi RC, #(2+1)*8
+  |  jump ->fff_res
+  |2:
+  |  // End of traversal: return nil.
+  |  tfrsi CARG2, #LJ_TNIL
+  |  tfrsi CARG1, #0
+  |  jump ->fff_restv
+  |
+  |.ffunc_1 pairs
+  |  checktab CARG2, ->fff_fallback
+  |  loadrd CARG4:CARG3, CFUNC:CARG3->upvalue[0]
+  |  loadri PC, FRAME_PC(BASE)
+  |  storerd #-8(BASE), CARG4:CARG3
+  |  storerd #0(BASE), CARG2:CARG1
+  |  tfrsi CARG1, #0
+  |  tfrsi CARG2, #LJ_TNIL
+  |  storerd #8(BASE), CARG2:CARG1
+  |  addi RA, BASE, #-8
+  |  tfrsi RC, #(3+1)*8
+  |  jump ->fff_res
+  |
+  |.ffunc_2 ipairs_aux
+  |  checktab CARG2, ->fff_fallback
+  |  checkint CARG4, ->fff_fallback
+  |  loadri TMP, TAB:CARG1->asize
+  |  addi CARG3, CARG3, #1
+  |  cmpgtu p0, TMP, CARG3		// p0 = (asize > index)
+  |  jumpf p0, >2			// If NOT (asize > index), branch. i.e., index >= asize.
+  |  loadri TMP, TAB:CARG1->array
+  |  asli TMP0, CARG3, #3
+  |  add TMP, TMP, TMP0
+  |  loadrd CARG2:CARG1, #0(TMP)
+  |  tfrsi TMP, #LJ_TNIL
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >2			// End of iteration, return 0 results.
+  |  loadri PC, FRAME_PC(BASE)
+  |  tfrsi CARG4, #LJ_TISNUM
+  |  storerd #-8(BASE), CARG4:CARG3
+  |  storerd #0(BASE), CARG2:CARG1
+  |  addi RA, BASE, #-8
+  |  tfrsi RC, #(2+1)*8
+  |  jump ->fff_res
+  |2:  // End of iteration: return 0 results.
+  |  loadri PC, FRAME_PC(BASE)
+  |  addi RA, BASE, #-8
+  |  tfrsi RC, #(0+1)*8
+  |  jump ->fff_res
+  |
+  |.ffunc_1 ipairs
+  |  checktab CARG2, ->fff_fallback
+  |  loadrd CARG4:CARG3, CFUNC:CARG3->upvalue[0]
+  |  loadri PC, FRAME_PC(BASE)
+  |  storerd #-8(BASE), CARG4:CARG3
+  |  storerd #0(BASE), CARG2:CARG1
+  |  tfrsi CARG1, #0
+  |  tfrsi CARG2, #LJ_TISNUM
+  |  storerd #8(BASE), CARG2:CARG1
+  |  addi RA, BASE, #-8
+  |  tfrsi RC, #(3+1)*8
+  |  jump ->fff_res
+  |
+  |//-- Base library: catch errors ----------------------------------------
+  |
+  |.ffunc pcall
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  jumpf p0, ->fff_fallback
+  |  loadub_gl TMP, hookmask
+  |  tfr RB, BASE
+  |  addi BASE, BASE, #8
+  |  andir TMP, TMP, #HOOK_ACTIVE
+  |  addi NARGS8:RC, NARGS8:RC, #-8
+  |  // No arg shifting needed: func at old BASE+0 is now FRAME_FUNC(new BASE).
+  |  tfrsi PC, #8+FRAME_PCALL
+  |  cmpeqi p0, TMP, #0
+  |  jumpt p0, ->vm_call_dispatch
+  |  tfrsi PC, #8+FRAME_PCALLH
+  |  jump ->vm_call_dispatch
+  |
+  |.ffunc xpcall
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG2:CARG1, #8(BASE)	// Load error handler (second arg).
+  |  checkfunc CARG2, ->fff_fallback	// Error handler must be a function.
+  |  loadrd CARG4:CARG3, #0(BASE)	// Load function (first arg).
+  |  storerd #0(BASE), CARG2:CARG1	// Swap: error handler -> slot 0.
+  |  storerd #8(BASE), CARG4:CARG3	// Swap: function -> slot 1.
+  |  loadub_gl TMP, hookmask
+  |  tfr RB, BASE
+  |  addi BASE, BASE, #16
+  |  andir TMP, TMP, #HOOK_ACTIVE
+  |  addi NARGS8:RC, NARGS8:RC, #-16
+  |  tfrsi PC, #16+FRAME_PCALL
+  |  cmpeqi p0, TMP, #0
+  |  jumpt p0, ->vm_call_dispatch
+  |  tfrsi PC, #16+FRAME_PCALLH
+  |  jump ->vm_call_dispatch
+  |
+  |//-- Coroutine library --------------------------------------------------
+  |
+  |.ffunc_1 coroutine_resume
+  |  checktp CARG2, ~LJ_TTHREAD
+  |  jumpf p0, ->fff_fallback
+  |  // CARG1 = thread
+  |  tfrsi TMP2, #0			// TMP2 = 0: resume mode.
+  |  jump ->coroutine_resume_shared
+  |
+  |.ffunc coroutine_wrap_aux
+  |  loadri L:CARG1, CFUNC:CARG3->upvalue[0].gcr
+  |  tfrsi TMP2, #1			// TMP2 = 1: wrap mode.
+  |
+  |->coroutine_resume_shared:
+  |  // CARG1 = coroutine lua_State, TMP2 = 0 (resume) or 1 (wrap).
+  |  loadri PC, FRAME_PC(BASE)
+  |  storeri L->base, BASE
+  |  loadri CARG2, L:CARG1->top
+  |  loadrub RA, L:CARG1->status
+  |  loadri RB, L:CARG1->base
+  |  add CARG3, CARG2, NARGS8:RC
+  |  add CARG4, CARG2, RA
+  |  storeri SAVE_PC, PC
+  |  cmpeq p0, CARG4, RB
+  |  jumpt p0, ->fff_fallback
+  |  loadri CARG4, L:CARG1->maxstack
+  |  loadri RB, L:CARG1->cframe
+  |  cmpgti p0, RA, #LUA_YIELD
+  |  jumpt p0, ->fff_fallback
+  |  cmpgtu p0, CARG3, CARG4
+  |  jumpt p0, ->fff_fallback
+  |  cmpeqi p0, RB, #0
+  |  jumpf p0, ->fff_fallback
+  |  // Move args to coroutine.
+  |  cmpeqi p0, TMP2, #0
+  |  jumpf p0, >3			// wrap: don't skip first arg.
+  |  addi CARG3, CARG3, #-8		// resume: keep resumed thread in stack for GC.
+  |  addi BASE, BASE, #8
+  |  addi NARGS8:RC, NARGS8:RC, #-8
+  |3:
+  |  storeri L:CARG1->top, CARG3
+  |  storeri L->top, BASE
+  |  tfrsi RB, #0
+  |2:
+  |  cmpeq p0, RB, NARGS8:RC
+  |  jumpt p0, >4
+  |  add TMP, BASE, RB
+  |  loadrd CARG4:CARG3, (TMP)
+  |  add TMP, CARG2, RB
+  |  storerd (TMP), CARG4:CARG3
+  |  addi RB, RB, #8
+  |  jump <2
+  |4:
+  |  tfrsi CARG3, #0
+  |  tfr L:RA, L:CARG1
+  |  tfrsi CARG4, #0
+  |  call ->vm_resume			// (lua_State *L, TValue *base, 0, 0)
+  |1:  // Returns thread status (also retry point after stack growth).
+  |  loadri CARG3, L:RA->base
+  |  loadri CARG4, L:RA->top
+  |  cmpgti p0, CRET1, #LUA_YIELD
+  |  loadri BASE, L->base
+  |  jumpt p0, >8
+  |  sub RC, CARG4, CARG3
+  |  loadri CARG1, L->maxstack
+  |  add CARG2, BASE, RC
+  |  cmpeqi p0, RC, #0
+  |  jumpt p0, >6			// No results?
+  |  cmpgtu p0, CARG2, CARG1
+  |  tfrsi RB, #0
+  |  jumpt p0, ->coro_stack_grow		// Need to grow stack.
+  |  storeri L:RA->top, CARG3		// Clear coroutine stack.
+  |5:  // Move results from coroutine.
+  |  add TMP, CARG3, RB
+  |  loadrd CARG2:CARG1, (TMP)
+  |  add TMP, BASE, RB
+  |  storerd (TMP), CARG2:CARG1
+  |  addi RB, RB, #8
+  |  cmpeq p0, RB, RC
+  |  jumpf p0, <5
+  |6:
+  |  cmpeqi p0, TMP2, #0
+  |  jumpf p0, >9			// wrap: different return path.
+  |  // resume: prepend true and return.
+  |  tfrsi CARG1, #LJ_TTRUE
+  |  addi RC, RC, #16
+  |7:
+  |  storeri #-4(BASE), CARG1		// Prepend true/false to results.
+  |  addi RA, BASE, #-8
+  |  andir CARG1, PC, #FRAME_TYPE
+  |  storeri SAVE_PC, PC
+  |  storeri SAVE_MULTRES, RC
+  |  cmpeqi p0, CARG1, #0
+  |  jumpt p0, ->BC_RET_Z		// Return to Lua frame.
+  |  jump ->vm_return			// Return to C frame.
+  |
+  |9:  // wrap: return results directly (no true/false prefix).
+  |  tfr RA, BASE
+  |  addi RC, RC, #8
+  |  andir CARG1, PC, #FRAME_TYPE
+  |  storeri SAVE_PC, PC
+  |  storeri SAVE_MULTRES, RC
+  |  cmpeqi p0, CARG1, #0
+  |  jumpt p0, ->BC_RET_Z
+  |  jump ->vm_return
+  |
+  |8:  // Coroutine returned with error (at co->top-1).
+  |  cmpeqi p0, TMP2, #0
+  |  jumpf p0, ->wrap_err		// wrap: throw error.
+  |  // resume: return false + error message.
+  |  addi CARG4, CARG4, #-8		// Point to error message at top-1.
+  |  loadrd CARG2:CARG1, (CARG4)	// Copy error message.
+  |  storerd #0(BASE), CARG2:CARG1
+  |  storeri L:RA->top, CARG4		// Remove error from coroutine stack.
+  |  tfrsi CARG1, #LJ_TFALSE
+  |  tfrsi RC, #(2+1)*8
+  |  jump <7
+  |
+  |->wrap_err:  // wrap: call error handler (throws, never returns).
+  |  tfr CARG1, L
+  |  tfr CARG2, L:RA
+  |  call extern lj_ffh_coroutine_wrap_err
+  |
+  |
+  |->coro_stack_grow:		// Handle stack expansion on return from yield.
+  |  tfr CARG1, L
+  |  lsri CARG2, RC, #3
+  |  call extern lj_state_growstack	// (lua_State *L, int n)
+  |  tfrsi CRET1, #0
+  |  jump <1
+  |
+  |.ffunc coroutine_yield
+  |  loadri CARG1, L->cframe
+  |  add CARG2, BASE, NARGS8:RC
+  |  storeri L->base, BASE
+  |  andir TMP, CARG1, #CFRAME_RESUME
+  |  storeri L->top, CARG2
+  |  cmpeqi p0, TMP, #0
+  |  tfrsi CRET1, #LUA_YIELD
+  |  tfrsi CARG3, #0
+  |  jumpt p0, ->fff_fallback
+  |  storeri L->cframe, CARG3
+  |  storerb L->status, CRET1
+  |  jump ->vm_leave_unw
+  |
+  |//-- Math library -------------------------------------------------------
+  |
+  |.ffunc_1 math_abs
+  |  checknum CARG2, ->fff_fallback
+  |  checkint CARG2, >1
+  |  cmpgti p0, CARG1, #-1
+  |  jumpt p0, ->fff_restv
+  |  tfrsi TMP, #0
+  |  sub CARG1, TMP, CARG1
+  |  // Check for overflow (INT32_MIN): return 2^31 as a double.
+  |  cmpgti p0, CARG1, #-1
+  |  jumpf p0, >2
+  |  jump ->fff_restv
+  |2:  // INT32_MIN overflow: return 2147483648.0 (0x41E0000000000000).
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0x41e00000
+  |  jump ->fff_restv
+  |1:  // FP abs.
+  |  tfrsi TMP, #0x7fffffff
+  |  and CARG2, CARG2, TMP
+  |  jump ->fff_restv
+  |
+  |.macro math_extern, func
+  |  .ffunc_n math_ .. func
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  call extern func
+  |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+  |  cmpeqi p0, CARG2, #-1
+  |  jumpf p0, ->fff_resn
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0xFFF80000		// Canonical NaN hi word.
+  |  jump ->fff_resn
+  |.endmacro
+  |
+  |.macro math_extern2, func
+  |  .ffunc_2 math_ .. func
+  |  // Reject integers and GC types for both args (need pure doubles).
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpgtu p0, TMP, CARG2			// p0 = first is float.
+  |  jumpf p0, ->fff_fallback
+  |  cmpgtu p0, TMP, CARG4			// p0 = second is float.
+  |  jumpf p0, ->fff_fallback
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  call extern func
+  |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+  |  cmpeqi p0, CARG2, #-1
+  |  jumpf p0, ->fff_resn
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0xFFF80000		// Canonical NaN hi word.
+  |  jump ->fff_resn
+  |.endmacro
+  |
+  |  math_extern sqrt
+  |  math_extern exp
+  |  math_extern log
+  |  math_extern log10
+  |  math_extern sin
+  |  math_extern cos
+  |  math_extern tan
+  |  math_extern asin
+  |  math_extern acos
+  |  math_extern atan
+  |  math_extern sinh
+  |  math_extern cosh
+  |  math_extern tanh
+  |  math_extern2 pow
+  |  math_extern2 atan2
+  |  math_extern2 fmod
+  |
+  |.ffunc_1 math_floor
+  |  checkint CARG2, >1			// Integer? Return as-is.
+  |  jump ->fff_restv
+  |1:
+  |  checknum CARG2, ->fff_fallback		// Reject non-numbers.
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  call extern floor
+  |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+  |  cmpeqi p0, CARG2, #-1
+  |  jumpf p0, ->fff_resn
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0xFFF80000		// Canonical NaN hi word.
+  |  jump ->fff_resn
+  |
+  |.ffunc_1 math_ceil
+  |  checkint CARG2, >1			// Integer? Return as-is.
+  |  jump ->fff_restv
+  |1:
+  |  checknum CARG2, ->fff_fallback		// Reject non-numbers.
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  call extern ceil
+  |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+  |  cmpeqi p0, CARG2, #-1
+  |  jumpf p0, ->fff_resn
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0xFFF80000		// Canonical NaN hi word.
+  |  jump ->fff_resn
+  |
+  |.ffunc math_min
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  jumpf p0, ->fff_fallback
+  |  checknum CARG2, ->fff_fallback
+  |  add RB, BASE, NARGS8:RC		// RB = end of args (loop limit).
+  |  addi RA, BASE, #8			// RA = iterator (2nd arg).
+  |1:
+  |  cmpgtu p0, RB, RA			// More args? (RA < RB)
+  |  jumpf p0, ->fff_restv		// Stop if RA >= RB.
+  |  loadrd CARG4:CARG3, #0(RA)
+  |  addi RA, RA, #8
+  |  checknum CARG4, ->fff_fallback
+  |  checkint CARG2, >3
+  |  checkint CARG4, >2
+  |  cmpgt p0, CARG1, CARG3
+  |  jumpf p0, <1
+  |  tfr CARG1, CARG3
+  |  tfr CARG2, CARG4
+  |  jump <1
+  |2:  // Current is int, new is double. Convert current int to double.
+  |  storerd #64(sp), CARG4:CARG3	// Save new arg.
+  |  call extern __floatsidf	// CARG1 (int) → CARG2:CARG1 (double).
+  |  loadrd CARG4:CARG3, #64(sp)	// Restore new arg.
+  |  jump >4
+  |3:  // Current is double. Check if new arg is also double.
+  |  checkint CARG4, >4		// New is double → label 4.
+  |  // New is int. Convert new to double, keep current.
+  |  storerd #64(sp), CARG2:CARG1	// Save current (double).
+  |  tfr CARG1, CARG3			// Integer value for conversion.
+  |  call extern __floatsidf
+  |  tfr CARG3, CARG1			// Converted double lo → CARG3.
+  |  tfr CARG4, CARG2			// Converted double hi → CARG4.
+  |  loadrd CARG2:CARG1, #64(sp)	// Restore current.
+  |4:  // FP comparison: CARG2:CARG1 = current, CARG4:CARG3 = new. Both doubles.
+  |  // For min: replace if current > new.
+  |  tfr TMP0, CARG1			// Save current in callee-saved TMP0:TMP1.
+  |  tfr TMP1, CARG2
+  |  storerd #64(sp), CARG4:CARG3	// Save new arg for potential replacement.
+  |  call extern __gtdf2
+  |  cmpgti p0, CRET1, #0		// p0 = current > new → replace with new.
+  |  tfr CARG1, TMP0			// Restore current (default: keep).
+  |  tfr CARG2, TMP1
+  |  jumpf p0, <1			// current <= new → keep, continue loop.
+  |  loadrd CARG2:CARG1, #64(sp)	// Replace with new (smaller) value.
+  |  jump <1
+  |
+  |.ffunc math_max
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  jumpf p0, ->fff_fallback
+  |  checknum CARG2, ->fff_fallback
+  |  add RB, BASE, NARGS8:RC		// RB = end of args (loop limit).
+  |  addi RA, BASE, #8			// RA = iterator (2nd arg).
+  |1:
+  |  cmpgtu p0, RB, RA			// More args? (RA < RB)
+  |  jumpf p0, ->fff_restv		// Stop if RA >= RB.
+  |  loadrd CARG4:CARG3, #0(RA)
+  |  addi RA, RA, #8
+  |  checknum CARG4, ->fff_fallback
+  |  checkint CARG2, >3
+  |  checkint CARG4, >2
+  |  cmpgt p0, CARG3, CARG1
+  |  jumpf p0, <1
+  |  tfr CARG1, CARG3
+  |  tfr CARG2, CARG4
+  |  jump <1
+  |2:  // Current is int, new is double. Convert current int to double.
+  |  storerd #64(sp), CARG4:CARG3	// Save new arg.
+  |  call extern __floatsidf	// CARG1 (int) → CARG2:CARG1 (double).
+  |  loadrd CARG4:CARG3, #64(sp)	// Restore new arg.
+  |  jump >4
+  |3:  // Current is double. Check if new arg is also double.
+  |  checkint CARG4, >4		// New is double → label 4.
+  |  // New is int. Convert new to double, keep current.
+  |  storerd #64(sp), CARG2:CARG1	// Save current (double).
+  |  tfr CARG1, CARG3			// Integer value for conversion.
+  |  call extern __floatsidf
+  |  tfr CARG3, CARG1			// Converted double lo → CARG3.
+  |  tfr CARG4, CARG2			// Converted double hi → CARG4.
+  |  loadrd CARG2:CARG1, #64(sp)	// Restore current.
+  |4:  // FP comparison: CARG2:CARG1 = current, CARG4:CARG3 = new. Both doubles.
+  |  // For max: replace if current < new.
+  |  tfr TMP0, CARG1			// Save current in callee-saved TMP0:TMP1.
+  |  tfr TMP1, CARG2
+  |  storerd #64(sp), CARG4:CARG3	// Save new arg for potential replacement.
+  |  call extern __gtdf2
+  |  cmpgti p0, CRET1, #-1		// p0 = current >= new → keep current.
+  |  tfr CARG1, TMP0			// Restore current (default: keep).
+  |  tfr CARG2, TMP1
+  |  jumpt p0, <1			// current >= new → keep, continue loop.
+  |  loadrd CARG2:CARG1, #64(sp)	// Replace with new (larger) value.
+  |  jump <1
+  |
+  |.ffunc_nn math_ldexp
+  |  checkint CARG4, ->fff_fallback
+  |  // CARG2:CARG1 = first arg (double or integer TValue in DUALNUM mode).
+  |  // CARG3 = second arg (int exp, verified by checkint above).
+  |  // If first arg is integer, convert to double before calling ldexp.
+  |  checkint CARG2, >1		// Not integer? Skip to >1.
+  |  // First arg is integer. Convert CARG1 (int) to double in CARG2:CARG1.
+  |  storeri #64(sp), CARG3		// Save exp (CARG3) across call.
+  |  call extern __floatsidf		// CARG1 (int) → CARG2:CARG1 (double).
+  |  loadri CARG3, #64(sp)		// Restore exp.
+  |1:  // CARG2:CARG1 = double, CARG3 = int exp.
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  call extern ldexp			// (double x, int exp)
+  |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+  |  cmpeqi p0, CARG2, #-1
+  |  jumpf p0, ->fff_resn
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0xFFF80000		// Canonical NaN hi word.
+  |  jump ->fff_resn
+  |
+  |.ffunc_n math_frexp
+  |  // CARG1:CARG2 = x (double), frexp(double x, int *exp)
+  |  addi CARG3, SP, #64		// CARG3 = &exp (use TMPD at sp+64).
+  |  call extern frexp
+  |  // Returns: mantissa in CARG1:CARG2, exp stored at TMPD.
+  |  loadri PC, FRAME_PC(BASE)
+  |  storerd #-8(BASE), CARG2:CARG1	// Store mantissa at slot 1.
+  |  loadri CARG3, TMPD		// Load exp (int) from TMPD.
+  |  tfrsi CARG4, #LJ_TISNUM		// Integer type tag.
+  |  tfrsi RC, #(2+1)*8		// 2 results.
+  |  storerd #0(BASE), CARG4:CARG3	// Store exp:tag at slot 2.
+  |  jump ->fff_res
+  |
+  |.ffunc_n math_modf
+  |  // CARG1:CARG2 = x (double), modf(double x, double *ipart)
+  |  loadri PC, FRAME_PC(BASE)	// Load PC before modf overwrites BASE-8.
+  |  addi CARG3, BASE, #-8		// CARG3 = &ipart (slot 1 at BASE-8).
+  |  call extern modf
+  |  // Returns: fractional in CARG1:CARG2, ipart stored at BASE-8.
+  |  tfrsi RC, #(2+1)*8		// 2 results.
+  |  storerd #0(BASE), CARG2:CARG1	// Store fractional at slot 2.
+  |  jump ->fff_res
+  |
+  |->ff_math_deg:
+  |.ffunc_n math_rad
+  |  // Multiply CARG1:CARG2 by upvalue[0] (conversion constant).
+  |  loadrd CARG4:CARG3, CFUNC:CARG3->upvalue[0]
+  |  call extern __hexagon_muldf3
+  |  jump ->fff_restv
+  |
+  |//-- String library -----------------------------------------------------
+  |
+  |.ffunc string_rep			// Fallback to C for now.
+  |  jump ->fff_fallback
+  |
+  |.ffunc string_reverse
+  |  ffgccheck
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  jumpf p0, ->fff_fallback
+  |  checkstr CARG2, ->fff_fallback
+  |  loadri CARG3, STR:CARG1->len
+  |  loadri TMP, DISPATCH_GL(tmpbuf.sz)(DISPATCH)
+  |  loadri CARG2, DISPATCH_GL(tmpbuf.buf)(DISPATCH)
+  |  tfr CARG4, CARG3
+  |  addi CARG1, STR:CARG1, #sizeof(GCstr)
+  |  cmpgtu p0, TMP, CARG3		// p0 = (sz > len) i.e. buffer big enough
+  |  jumpf p0, ->fff_fallback
+  |1:  // Reverse string copy.
+  |  addi CARG4, CARG4, #-1
+  |  cmpgti p0, CARG4, #-1
+  |  jumpf p0, ->fff_newstr
+  |  loadrub TMP, #0(CARG1)
+  |  addi CARG1, CARG1, #1
+  |  add TMP0, CARG2, CARG4
+  |  storerb #0(TMP0), TMP
+  |  jump <1
+  |
+  |.macro ffstring_case, name, lo
+  |  .ffunc name
+  |  ffgccheck
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  cmpgtui p0, NARGS8:RC, #7
+  |  jumpf p0, ->fff_fallback
+  |  checkstr CARG2, ->fff_fallback
+  |  loadri CARG3, STR:CARG1->len
+  |  loadri TMP, DISPATCH_GL(tmpbuf.sz)(DISPATCH)
+  |  loadri CARG2, DISPATCH_GL(tmpbuf.buf)(DISPATCH)
+  |  tfrsi CARG4, #0
+  |  addi CARG1, STR:CARG1, #sizeof(GCstr)
+  |  cmpgtu p0, TMP, CARG3		// p0 = (sz > len)
+  |  jumpf p0, ->fff_fallback
+  |1:  // ASCII case conversion.
+  |  cmpgtu p0, CARG3, CARG4		// p0 = (len > idx) → more to do
+  |  jumpf p0, ->fff_newstr
+  |  add TMP0, CARG1, CARG4
+  |  loadrub TMP, #0(TMP0)
+  |  addi TMP2, TMP, #-lo
+  |  cmpgtui p0, TMP2, #25		// p0 = (ch - lo > 25) i.e. not in range
+  |  jumpt p0, >2
+  |  tfrsi TMP2, #0x20
+  |  xor TMP, TMP, TMP2		// Toggle case.
+  |2:
+  |  add TMP0, CARG2, CARG4
+  |  storerb #0(TMP0), TMP
+  |  addi CARG4, CARG4, #1
+  |  jump <1
+  |.endmacro
+  |
+  |  ffstring_case string_lower, 65
+  |  ffstring_case string_upper, 97
+  |
+  |->fff_resstr:
+  |  loadri BASE, L->base		// Reload BASE (may have moved).
+  |  tfrsi CARG2, #LJ_TSTR
+  |  jump ->fff_restv
+  |
+  |.ffunc_1 string_len
+  |  checkstr CARG2, ->fff_fallback
+  |  loadri CARG1, STR:CARG1->len
+  |  tfrsi CARG2, #LJ_TISNUM
+  |  jump ->fff_restv
+  |
+  |.ffunc string_byte			// Only handle the 1-arg case here.
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  loadri PC, FRAME_PC(BASE)
+  |  cmpgtui p0, NARGS8:RC, #8		// More than 1 arg?
+  |  jumpt p0, ->fff_fallback		// Fall back for multi-arg (range).
+  |  cmpgtui p0, NARGS8:RC, #7		// At least 1 arg?
+  |  jumpf p0, ->fff_fallback
+  |  checkstr CARG2, ->fff_fallback
+  |  loadri CARG3, STR:CARG1->len
+  |  addi CARG1, STR:CARG1, #sizeof(GCstr)
+  |  loadrub CARG1, #0(CARG1)		// Load first byte (always ok, NUL at end).
+  |  tfrsi CARG2, #LJ_TISNUM
+  |  storerd #-8(BASE), CARG2:CARG1
+  |  addi RA, BASE, #-8
+  |  tfrsi RC, #(0+1)*8		// Assume empty string: 0 results.
+  |  cmpgti p0, CARG3, #0
+  |  jumpt p0, >1
+  |  jump ->fff_res
+  |1:
+  |  tfrsi RC, #(1+1)*8		// Non-empty string: 1 result.
+  |  jump ->fff_res
+  |
+  |.ffunc string_char			// Only handle the 1-arg case here.
+  |  ffgccheck
+  |  cmpgtui p0, NARGS8:RC, #8		// More than 1 arg?
+  |  jumpt p0, ->fff_fallback		// Fall back for multi-arg.
+  |  cmpgtui p0, NARGS8:RC, #7		// At least 1 arg?
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG2:CARG1, #0(BASE)
+  |  checkint CARG2, ->fff_fallback
+  |  cmpgtui p0, CARG1, #255
+  |  jumpt p0, ->fff_fallback
+  |  storeri TMPD, CARG1		// Store char byte value to TMPD on stack.
+  |  addi CARG2, TMPDp, #64		// CARG2 = pointer to stored byte (little-endian).
+  |  tfrsi CARG3, #1
+  |  jump ->fff_newstr
+  |
+  |.ffunc string_sub
+  |  ffgccheck
+  |  loadrd CARG2:CARG1, #0(BASE)	// arg0: CARG1=GCStr*, CARG2=type.
+  |  cmpgtui p0, NARGS8:RC, #15	// Need >= 2 args.
+  |  jumpf p0, ->fff_fallback
+  |  checkstr CARG2, ->fff_fallback	// arg0 must be string.
+  |  loadri TMP1, STR:CARG1->len	// TMP1 = strlen.
+  |  tfr TMP0, CARG1			// Save GCStr* in TMP0.
+  |  loadrd CARG4:CARG3, #8(BASE)	// arg1: CARG3=start, CARG4=start type.
+  |  checkint CARG4, ->fff_fallback	// start must be int.
+  |  tfrsi RB, #-1			// Default end = -1.
+  |  cmpgtui p0, NARGS8:RC, #23	// 3+ args?
+  |  jumpf p0, >1
+  |  loadri RB, #16(BASE)		// arg2 lo = end value.
+  |  loadri CARG4, #20(BASE)		// arg2 hi = end type.
+  |  checkint CARG4, ->fff_fallback	// end must be int.
+  |1:
+  |  // CARG3 = start, RB = end, TMP1 = strlen, TMP0 = GCStr*.
+  |  addi CARG4, TMP1, #1		// CARG4 = len + 1.
+  |  // Adjust start: if (start < 0) start += len+1; if (start < 1) start = 1.
+  |  cmpgti p0, CARG3, #-1
+  |  jumpt p0, >2			// Skip negative adjustment if start >= 0.
+  |  add CARG3, CARG3, CARG4		// start += len+1 (negative index).
+  |2:
+  |  cmpgti p0, CARG3, #0
+  |  jumpt p0, >3			// Skip clamp if start >= 1.
+  |  tfrsi CARG3, #1			// Clamp start >= 1.
+  |3:
+  |  // Adjust end: if (end < 0) end += len+1; if (end < 0) end = 0.
+  |  cmpgti p0, RB, #-1
+  |  jumpt p0, >5			// Skip negative adjustment if end >= 0.
+  |  add RB, RB, CARG4			// end += len+1 (negative index).
+  |  cmpgti p0, RB, #-1		// Clamp end >= 0.
+  |  jumpt p0, >5
+  |  tfrsi RB, #0
+  |5:
+  |  cmpgt p0, RB, TMP1		// Clamp end <= strlen.
+  |  jumpf p0, >6
+  |  tfr RB, TMP1
+  |6:
+  |  // Compute: ptr = str_data + start - 1, len = end - start + 1.
+  |  addi CARG2, STR:TMP0, #sizeof(GCstr)
+  |  addi TMP, CARG3, #-1		// TMP = start - 1 (0-based offset).
+  |  add CARG2, CARG2, TMP		// CARG2 = data + (start-1).
+  |  sub CARG3, RB, CARG3		// CARG3 = end - start.
+  |  addi CARG3, CARG3, #1		// CARG3 = end - start + 1 = length.
+  |  cmpgti p0, CARG3, #0
+  |  jumpf p0, >7			// If length <= 0: empty string.
+  |->fff_newstr:
+  |  // CARG2 = str, CARG3 = len.
+  |  loadri PC, FRAME_PC(BASE)
+  |  storeri L->base, BASE
+  |  storeri SAVE_PC, PC
+  |  tfr CARG1, L
+  |  call extern lj_str_new		// (lua_State *L, const char *str, size_t l)
+  |  // Returns GCstr *.
+  |  jump ->fff_resstr
+  |7:  // Empty string.
+  |->fff_emptystr:
+  |  addi CARG1, DISPATCH, #DISPATCH_GL(strempty)
+  |  tfrsi CARG2, #LJ_TSTR
+  |  loadri PC, FRAME_PC(BASE)
+  |  jump ->fff_restv
+  |
+  |//-- Table library -------------------------------------------------------
+  |
+  |.ffunc_1 table_getn
+  |  checktab CARG2, ->fff_fallback
+  |  call extern lj_tab_len		// (GCtab *t)
+  |  // Returns uint32_t (but less than 2^31).
+  |  tfrsi CARG2, #LJ_TISNUM
+  |  jump ->fff_restv
+  |
+  |//-- Bit library --------------------------------------------------------
+  |
+  |.macro .ffunc_bit, name
+  |  .ffunc_1 bit_ .. name
+  |  // CARG1 = lo word, CARG2 = hi word of first arg
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >6			// Integer -> skip conversion.
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback		// Non-number type -> fallback.
+  |  // Double: convert to int using tobit trick (add 2^52+2^51).
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000	// hi word of 2^52+2^51
+  |  dfadd CARG2:CARG1, CARG2:CARG1, CARG4:CARG3
+  |  // CARG1 now has the int32 tobit result.
+  |6:
+  |.endmacro
+  |
+  |.macro .ffunc_bit_op, name, op
+  |  .ffunc_bit name
+  |  tfr RA, BASE
+  |  addi RB, BASE, #8
+  |  add RC, BASE, NARGS8:RC
+  |1:
+  |  cmpgtu p0, RC, RB			// More args? (RB < RC)
+  |  jumpf p0, ->fff_resi		// Stop if RB >= RC.
+  |  loadrd CARG4:CARG3, #0(RB)
+  |  addi RB, RB, #8
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG4, TMP
+  |  jumpt p0, >7			// Integer arg -> apply op directly.
+  |  cmpgtu p0, CARG4, TMP
+  |  jumpt p0, ->fff_fallback		// Non-number type -> fallback.
+  |  // Double arg: convert to int via tobit.
+  |  tfr TMP0, CARG1			// Save accumulator.
+  |  tfrsi CARG1, #0			// lo word of magic = 0
+  |  tfrsi32 CARG2, #0x43380000	// hi word of 2^52+2^51
+  |  dfadd CARG4:CARG3, CARG4:CARG3, CARG2:CARG1
+  |  tfr CARG1, TMP0			// Restore accumulator.
+  |7:
+  |  op CARG1, CARG1, CARG3
+  |  jump <1
+  |.endmacro
+  |
+  |.ffunc_bit_op band, and
+  |.ffunc_bit_op bor, or
+  |.ffunc_bit_op bxor, xor
+  |
+  |.ffunc_bit bswap
+  |  // Inline byte swap: ABCD -> DCBA
+  |  // Swap adjacent bytes: ((x>>8)&0x00FF00FF) | ((x&0x00FF00FF)<<8)
+  |  lsri TMP, CARG1, #8
+  |  tfrsi32 CARG3, #0x00FF00FF
+  |  and TMP, TMP, CARG3
+  |  and CARG3, CARG1, CARG3
+  |  asli CARG3, CARG3, #8
+  |  or TMP, TMP, CARG3
+  |  // Swap halfwords: (x>>16) | (x<<16)
+  |  asli CARG1, TMP, #16
+  |  lsri TMP, TMP, #16
+  |  or CARG1, CARG1, TMP
+  |  jump ->fff_resi
+  |
+  |.ffunc_bit bnot
+  |  addi TMP, CARG1, #0
+  |  tfrsi CARG1, #-1
+  |  xor CARG1, CARG1, TMP
+  |  jump ->fff_resi
+  |
+  |.ffunc bit_lshift
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG4:CARG3, #8(BASE)	// Load shift amount.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG4, TMP
+  |  jumpt p0, >6
+  |  cmpgtu p0, CARG4, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0x43380000
+  |  dfadd CARG4:CARG3, CARG4:CARG3, CARG2:CARG1
+  |6:
+  |  loadrd CARG2:CARG1, #0(BASE)	// Load value.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >7
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfr TMP0, CARG3			// Save shift amount.
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000
+  |  dfadd CARG2:CARG1, CARG2:CARG1, CARG4:CARG3
+  |  tfr CARG3, TMP0			// Restore shift amount.
+  |7:
+  |  andir CARG3, CARG3, #31
+  |  asl CARG1, CARG1, CARG3
+  |  jump ->fff_resi
+  |
+  |.ffunc bit_rshift
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG4:CARG3, #8(BASE)	// Load shift amount.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG4, TMP
+  |  jumpt p0, >6
+  |  cmpgtu p0, CARG4, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0x43380000
+  |  dfadd CARG4:CARG3, CARG4:CARG3, CARG2:CARG1
+  |6:
+  |  loadrd CARG2:CARG1, #0(BASE)	// Load value.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >7
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfr TMP0, CARG3
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000
+  |  dfadd CARG2:CARG1, CARG2:CARG1, CARG4:CARG3
+  |  tfr CARG3, TMP0
+  |7:
+  |  andir CARG3, CARG3, #31
+  |  lsr CARG1, CARG1, CARG3
+  |  jump ->fff_resi
+  |
+  |.ffunc bit_arshift
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG4:CARG3, #8(BASE)	// Load shift amount.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG4, TMP
+  |  jumpt p0, >6
+  |  cmpgtu p0, CARG4, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0x43380000
+  |  dfadd CARG4:CARG3, CARG4:CARG3, CARG2:CARG1
+  |6:
+  |  loadrd CARG2:CARG1, #0(BASE)	// Load value.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >7
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfr TMP0, CARG3
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000
+  |  dfadd CARG2:CARG1, CARG2:CARG1, CARG4:CARG3
+  |  tfr CARG3, TMP0
+  |7:
+  |  andir CARG3, CARG3, #31
+  |  asr CARG1, CARG1, CARG3
+  |  jump ->fff_resi
+  |
+  |.ffunc bit_rol
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG4:CARG3, #8(BASE)	// Load shift amount.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG4, TMP
+  |  jumpt p0, >6
+  |  cmpgtu p0, CARG4, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0x43380000
+  |  dfadd CARG4:CARG3, CARG4:CARG3, CARG2:CARG1
+  |6:
+  |  loadrd CARG2:CARG1, #0(BASE)	// Load value.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >7
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfr TMP0, CARG3
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000
+  |  dfadd CARG2:CARG1, CARG2:CARG1, CARG4:CARG3
+  |  tfr CARG3, TMP0
+  |7:
+  |  andir CARG3, CARG3, #31
+  |  asl TMP, CARG1, CARG3		// hi = x << n
+  |  tfrsi CARG4, #32
+  |  sub CARG4, CARG4, CARG3		// 32 - n
+  |  lsr CARG1, CARG1, CARG4		// lo = x >> (32-n)
+  |  or CARG1, CARG1, TMP		// result = lo | hi
+  |  jump ->fff_resi
+  |
+  |.ffunc bit_ror
+  |  cmpgtui p0, NARGS8:RC, #15
+  |  jumpf p0, ->fff_fallback
+  |  loadrd CARG4:CARG3, #8(BASE)	// Load shift amount.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG4, TMP
+  |  jumpt p0, >6
+  |  cmpgtu p0, CARG4, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfrsi CARG1, #0
+  |  tfrsi32 CARG2, #0x43380000
+  |  dfadd CARG4:CARG3, CARG4:CARG3, CARG2:CARG1
+  |6:
+  |  loadrd CARG2:CARG1, #0(BASE)	// Load value.
+  |  tfrsi TMP, #LJ_TISNUM
+  |  cmpeq p0, CARG2, TMP
+  |  jumpt p0, >7
+  |  cmpgtu p0, CARG2, TMP
+  |  jumpt p0, ->fff_fallback
+  |  tfr TMP0, CARG3
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000
+  |  dfadd CARG2:CARG1, CARG2:CARG1, CARG4:CARG3
+  |  tfr CARG3, TMP0
+  |7:
+  |  andir CARG3, CARG3, #31
+  |  lsr TMP, CARG1, CARG3		// lo = x >> n
+  |  tfrsi CARG4, #32
+  |  sub CARG4, CARG4, CARG3		// 32 - n
+  |  asl CARG1, CARG1, CARG4		// hi = x << (32-n)
+  |  or CARG1, CARG1, TMP		// result = hi | lo
+  |  jump ->fff_resi
+  |
+  |.ffunc_bit tobit
+  |->fff_resi:
+  |  tfrsi CARG2, #LJ_TISNUM
+  |->fff_resn:
+  |->fff_restv:
+  |  loadri PC, FRAME_PC(BASE)
+  |  addi RA, BASE, #-8
+  |  storerd #-8(BASE), CARG2:CARG1
+  |  tfrsi RC, #(1+1)*8
+  |->fff_res:
+  |  // RC = (nresults+1)*8, PC = return.
+  |  andir CARG1, PC, #FRAME_TYPE
+  |  storeri SAVE_MULTRES, RC
+  |  addi RA, BASE, #-8
+  |  cmpeqi p0, CARG1, #0
+  |  jumpf p0, ->vm_return
+  |  loadri INS, #-4(PC)
+  |  decode_RB8 RB, INS
+  |5:
+  |  cmpgtu p0, RB, RC		// More results expected?
+  |  jumpt p0, >6
+  |  decode_RA8 CARG1, INS
+  |  sub BASE, RA, CARG1
+  |  ins_NEXT
+  |6:
+  |  tfrsi CARG2, #LJ_TNIL
+  |  add TMP, RA, RC
+  |  storeri #-4(TMP), CARG2	// Store nil type tag at RA+RC-4 (hi word).
+  |  addi RC, RC, #8
+  |  jump <5
+  |
+  |->fff_fallback:		// Call fast function fallback.
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)	// Reload CFUNC from frame.
+  |  add RC, BASE, NARGS8:RC
+  |  loadri PC, FRAME_PC(BASE)		// Load PC before call (C func may overwrite).
+  |  storeri L->top, RC
+  |  loadri TMP, CFUNC:CARG3->f
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC			// Store correct PC for error reporting.
+  |  callr TMP			// (lua_State *L)
+  |  // Either throws an error, or recovers and returns -1, 0 or nresults+1.
+  |  loadri BASE, L->base
+  |  cmpgti p0, CRET1, #0
+  |  jumpt p0, >3
+  |1:  // Returned 0 or -1: retry fast path.
+  |  cmpeqi p0, CRET1, #0		// Check before clobbering CRET1 (=R0).
+  |  loadri CARG1, L->top
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)
+  |  sub NARGS8:RC, CARG1, BASE
+  |  jumpf p0, ->vm_call_tail		// Returned -1? Tailcall.
+  |  ins_callt				// Returned 0: retry fast path.
+  |3:  // Return results from fast function.
+  |  asli RC, CRET1, #3
+  |  addi RA, BASE, #-8
+  |  // PC already loaded before the call -- FRAME_PC may be overwritten by C func.
+  |  jump ->fff_res
+  |
+  |// Reconstruct previous base for vmeta_call during tailcall.
+  |->vm_call_tail:
+  |  andir CARG1, PC, #FRAME_TYPE
+  |  andir CARG2, PC, #-8		// CARG2 = PC & ~FRAME_TYPEP
+  |  cmpeqi p0, CARG1, #0		// Lua frame (FRAME_LUA == 0)?
+  |  jumpf p0, >4
+  |  // Lua frame: decode RA from previous bytecode instruction.
+  |  loadri INS, -4(PC)
+  |  lsri CARG2, INS, #8
+  |  andir CARG2, CARG2, #255		// RA = (INS >> 8) & 0xFF
+  |  asli CARG2, CARG2, #3		// RA * 8
+  |  addi CARG2, CARG2, #8		// (RA+1) * 8
+  |4:
+  |  sub RB, BASE, CARG2
+  |  jump ->vm_call_dispatch		// Resolve again for tailcall.
+  |
+  |->fff_gcstep:		// Call GC step function.
+  |  // CARG1/CARG2 set by ffgccheck.
+  |  tfr TMP0, lr			// Save LR (TMP0=r21, callee-saved).
+  |  storeri L->base, BASE
+  |  tfr CARG1, L
+  |  storeri SAVE_PC, PC
+  |  call extern lj_gc_step	// (lua_State *L)
+  |  loadri BASE, L->base
+  |  tfrsi TMP, #LJ_TFUNC
+  |  loadri CFUNC:CARG3, FRAME_FUNC(BASE)  // Reload CFUNC.
+  |  jumpr TMP0			// Return via saved LR.
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Special dispatch targets -------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_record:			// Dispatch target for recording phase.
+  |.if JIT
+  |  loadub_gl TMP, hookmask
+  |  andir TMP0, TMP, #HOOK_VMEVENT	// No recording while in vmevent.
+  |  cmpeqi p0, TMP0, #0
+  |  jumpf p0, >5
+  |  // Decrement the hookcount for consistency, but always call dispatch.
+  |  loadri CARG2, DISPATCH_GL(hookcount)(DISPATCH)
+  |  andir TMP0, TMP, #HOOK_ACTIVE
+  |  cmpeqi p0, TMP0, #0
+  |  jumpf p0, >1
+  |  addi CARG2, CARG2, #-1
+  |  andir TMP0, TMP, #LUA_MASKLINE|LUA_MASKCOUNT
+  |  cmpeqi p0, TMP0, #0
+  |  jumpt p0, >1
+  |  storeri DISPATCH_GL(hookcount)(DISPATCH), CARG2
+  |  jump >1
+  |.endif
+  |
+  |->vm_rethook:			// Dispatch target for return hooks.
+  |  loadub_gl TMP, hookmask
+  |  andir TMP0, TMP, #HOOK_ACTIVE
+  |  cmpeqi p0, TMP0, #0
+  |  jumpt p0, >1			// Hook NOT active? Call hook.
+  |5:  // Re-dispatch to static ins.
+  |  loadri INS, #-4(PC)
+  |  decode_OP TMP, INS
+  |  asli TMP, TMP, #2
+  |  add TMP, DISPATCH, TMP
+  |  loadri TMP, GG_DISP2STATIC(TMP)
+  |  decode_RA8 RA, INS
+  |  decode_RD RC, INS
+  |  jumpr TMP
+  |
+  |->vm_inshook:			// Dispatch target for instr/line hooks.
+  |  // NOTE: PC = current_instruction + 4 (from ins_NEXT). Do NOT adjust here.
+  |  // Label 4 expects PC at current+4 so #-4(PC) loads the current instruction.
+  |  loadub_gl TMP, hookmask
+  |  andir TMP0, TMP, #HOOK_ACTIVE
+  |  cmpeqi p0, TMP0, #0
+  |  jumpf p0, >5			// Hook already active? Re-dispatch static.
+  |  andir TMP0, TMP, #LUA_MASKLINE|LUA_MASKCOUNT
+  |  cmpeqi p0, TMP0, #0
+  |  jumpt p0, >5			// No line/count hooks? Re-dispatch.
+  |  loadri CARG2, DISPATCH_GL(hookcount)(DISPATCH)
+  |  addi CARG2, CARG2, #-1
+  |  storeri DISPATCH_GL(hookcount)(DISPATCH), CARG2
+  |  cmpeqi p0, CARG2, #0
+  |  jumpt p0, >1
+  |  andir TMP0, TMP, #LUA_MASKLINE
+  |  cmpeqi p0, TMP0, #0
+  |  jumpt p0, >5
+  |1:
+  |  tfr CARG1, L
+  |  storeri L->base, BASE
+  |  tfr CARG2, PC		// CARG2 = PC (past current instruction).
+  |  // lj_dispatch_ins uses pc[-1] for current ins, same as ARM convention.
+  |  call extern lj_dispatch_ins	// (lua_State *L, const BCIns *pc)
+  |3:
+  |  loadri BASE, L->base
+  |4:  // Re-dispatch to static ins.
+  |  loadri INS, #-4(PC)
+  |  decode_OP TMP, INS
+  |  asli TMP, TMP, #2
+  |  add TMP, DISPATCH, TMP
+  |  loadri TMP, GG_DISP2STATIC(TMP)
+  |  decode_RA8 RA, INS
+  |  decode_RD RC, INS
+  |  jumpr TMP
+  |
+  |5:  // Re-dispatch to static ins (skip hook, INS/RA/RC already decoded).
+  |  decode_OP TMP, INS
+  |  asli TMP, TMP, #2
+  |  add TMP, DISPATCH, TMP
+  |  loadri TMP, GG_DISP2STATIC(TMP)
+  |  jumpr TMP
+  |
+  |->cont_hook:			// Continue from hook yield.
+  |  loadri TMP, #-24(CARG4)
+  |  addi PC, PC, #4
+  |  storeri SAVE_MULTRES, TMP	// Restore MULTRES for *M ins.
+  |  jump <4
+  |
+  |->cont_stitch:			// Trace stitching (stub, not used on master).
+  |.if JIT
+  |  jump ->cont_nop
+  |.endif
+  |
+  |->vm_hotloop:			// Hot loop counter underflow.
+  |.if JIT
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)  // Same as curr_topL(L).
+  |  addi CARG1, DISPATCH, #GG_DISP2J
+  |  storeri SAVE_PC, PC
+  |  loadri CARG3, LFUNC:CARG3->pc
+  |  tfr CARG2, PC
+  |  storeri DISPATCH_J(L)(DISPATCH), L
+  |  loadrub CARG3, PC2PROTO(framesize)(CARG3)
+  |  storeri L->base, BASE
+  |  asli CARG3, CARG3, #3
+  |  add CARG3, BASE, CARG3
+  |  storeri L->top, CARG3
+  |  call extern lj_trace_hot	// (jit_State *J, const BCIns *pc)
+  |  jump <3
+  |.endif
+  |
+  |->vm_hotcall:			// Hot call counter underflow.
+  |.if JIT
+  |  orir CARG2, PC, #1
+  |  jump ->vm_hotcall2
+  |.endif
+  |
+  |->vm_callhook:			// Dispatch target for call hooks.
+  |  tfr CARG2, PC
+  |->vm_hotcall2:
+  |  add CARG4, BASE, RC
+  |  storeri SAVE_PC, PC
+  |  tfr CARG1, L
+  |  storeri L->base, BASE
+  |  sub RA, RA, BASE
+  |  storeri L->top, CARG4
+  |  call extern lj_dispatch_call	// (lua_State *L, const BCIns *pc)
+  |  // Returns ASMFunction.
+  |  loadri BASE, L->base
+  |  loadri CARG4, L->top
+  |  tfrsi CARG2, #0
+  |  add RA, BASE, RA
+  |  sub RC, CARG4, BASE
+  |  storeri SAVE_PC, CARG2		// Invalidate for subsequent line hook.
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)
+  |  loadri INS, #-4(PC)
+  |  jumpr CRET1
+  |
+  |->vm_NYI:
+  |.if JIT
+  |  tfrsi CARG2, #0			// NYI error code.
+  |  storeri L->base, BASE
+  |  addi CARG1, DISPATCH, #GG_DISP2J	// CARG1 = jit_State *J
+  |  storeri SAVE_PC, PC
+  |  call extern lj_trace_err	// (jit_State *J, TraceError e)
+  |  loadri BASE, L->base
+  |  ins_next
+  |.else
+  |  // Should not be reached: all bytecodes should be implemented.
+  |  tfrsi CARG1, #1
+  |  call extern exit
+  |.endif
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Trace exit handler -------------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_exit_handler:
+  |.if JIT
+  |  // At entry: r28(TMP) = traceno, memw(sp+#0) = exitno.
+  |  // JGL (r30) = global_State + 32768 (set by BC_JLOOP).
+  |  // All other regs have their trace-exit values.
+  |
+  |  // Allocate ExitState on stack: 32 GPRs * 4 = 128 bytes.
+  |  addi sp, sp, #-128
+  |
+  |  // Save GPR pairs r0:r1 through r26:r27.
+  |  storerd #0(sp), r1:r0
+  |  storerd #8(sp), r3:r2
+  |  storerd #16(sp), r5:r4
+  |  storerd #24(sp), r7:r6
+  |  storerd #32(sp), r9:r8
+  |  storerd #40(sp), r11:r10
+  |  storerd #48(sp), r13:r12
+  |  storerd #56(sp), r15:r14
+  |  storerd #64(sp), r17:r16
+  |  storerd #72(sp), r19:r18
+  |  storerd #80(sp), r21:r20
+  |  storerd #88(sp), r23:r22
+  |  storerd #96(sp), r25:r24
+  |  storerd #104(sp), r27:r26
+  |
+  |  // Save r28 (clobbered with traceno -- clear in ExitState).
+  |  tfrsi r0, #0
+  |  storeri #112(sp), r0		// ExitState.gpr[28] = 0
+  |  // Compute and save original SP.
+  |  addi r1, sp, #128
+  |  storeri #116(sp), r1		// ExitState.gpr[29] = original SP
+  |  // Save r30 (JGL) and r31 (LR) as-is.
+  |  storeri #120(sp), r30		// ExitState.gpr[30]
+  |  storeri #124(sp), r31		// ExitState.gpr[31]
+  |
+  |  // Recover DISPATCH from JGL.
+  |  addi DISPATCH, JGL, #-GG_DISP2G-32768
+  |
+  |  // Load exit number from original stack (saved there by the exit stub).
+  |  loadri TMP0, #0(r1)		// TMP0 = exitno
+  |
+  |  // Set vmstate to EXIT.
+  |  mv_vmstate TMP1, EXIT
+  |  st_vmstate TMP1
+  |
+  |  // Load L and BASE from global state.
+  |  loadri LREG, DISPATCH_GL(jit_L)(DISPATCH)
+  |  loadri BASE, DISPATCH_GL(jit_base)(DISPATCH)
+  |
+  |  // Store trace exit info to jit_State.
+  |  storeri DISPATCH_J(L)(DISPATCH), LREG
+  |  storeri DISPATCH_J(parent)(DISPATCH), r28	// r28 still has traceno
+  |  storeri L->base, BASE
+  |  storeri DISPATCH_J(exitno)(DISPATCH), TMP0
+  |
+  |  // Clear jit_base and jit_L.
+  |  tfrsi TMP1, #0
+  |  storeri DISPATCH_GL(jit_base)(DISPATCH), TMP1
+  |  storeri DISPATCH_GL(jit_L)(DISPATCH), TMP1
+  |
+  |  // Call lj_trace_exit(jit_State *J, ExitState *ex).
+  |  addi CARG1, DISPATCH, #GG_DISP2J
+  |  tfr CARG2, sp			// ExitState starts at sp
+  |  call extern lj_trace_exit
+  |
+  |  // Returns MULTRES (unscaled) or negated error code in CRET1 (r0).
+  |  // Restore sp from L->cframe.
+  |  loadri TMP0, L->cframe
+  |  loadri BASE, L->base
+  |  andir sp, TMP0, #-8		// sp = cframe_raw(L)
+  |  loadri PC, SAVE_PC		// Restore saved PC.
+  |  storeri SAVE_L, LREG		// Set SAVE_L (on-trace resume/yield).
+  |  jump >1
+  |.endif
+  |
+  |->vm_exit_interp:
+  |.if JIT
+  |  // CRET1 = MULTRES or negated error code, BASE, PC and JGL set.
+  |  loadri LREG, SAVE_L
+  |  addi DISPATCH, JGL, #-GG_DISP2G-32768
+  |  storeri L->base, BASE
+  |1:
+  |  // Check for error from exit.
+  |  // Errors are -1..-LUA_ERRERR. -17 is NOT an error (static dispatch).
+  |  // Use unsigned compare: error iff unsigned(CRET1) > unsigned(-LUA_ERRERR-1).
+  |  tfrsi TMP, #-LUA_ERRERR-1
+  |  cmpgtu p0, CRET1, TMP
+  |  jumpt p0, >9
+  |
+  |  loadri LFUNC:RB, FRAME_FUNC(BASE)
+  |  asli TMP0, CRET1, #3		// MULTRES = CRET1 * 8
+  |  addi TMP2, CRET1, #17		// Static dispatch? (CRET1 == -17)
+  |  storeri SAVE_MULTRES, TMP0
+  |  loadri TMP1, LFUNC:RB->pc
+  |  tfrsi TMP, #0
+  |  storeri DISPATCH_GL(jit_base)(DISPATCH), TMP // Clear jit_base.
+  |  storeri DISPATCH_GL(jit_L)(DISPATCH), TMP    // Clear jit_L.
+  |  loadri KBASE, PC2PROTO(k)(TMP1)
+  |
+  |  // Set vmstate to INTERP: ~LJ_VMST_INTERP == -1
+  |  tfrsi TMP1, #-1
+  |  st_vmstate TMP1
+  |
+  |  // Modified copy of ins_next which handles the roll-back PC.
+  |  loadri INS, #0(PC)
+  |  addi PC, PC, #4
+  |  cmpeqi p0, TMP2, #0
+  |  jumpt p0, >5			// Jump to static dispatch.
+  |  decode_OP OP, INS
+  |  asli TMP0, OP, #2
+  |  add TMP0, DISPATCH, TMP0
+  |  loadri TMP1, #0(TMP0)		// TMP1 = handler address.
+  |  decode_RA8 RA, INS
+  |  decode_RD RC, INS
+  |  // Check if we're dispatching to a function header (OP >= BC_FUNCF).
+  |  // Hexagon cmpgt: p0 = (Rs > Rt), so swap to check OP < BC_FUNCF.
+  |  tfrsi TMP, #BC_FUNCF
+  |  cmpgt p0, TMP, OP			// p0 = (BC_FUNCF > OP) = (OP < BC_FUNCF)
+  |  jumpf p0, >2			// If OP >= BC_FUNCF: function header.
+  |  jumpr TMP1			// Normal bytecode dispatch.
+  |2:
+  |  // Function header dispatch -- check for fast function below.
+  |  tfrsi TMP, #BC_FUNCC+2
+  |  cmpgt p0, TMP, OP			// p0 = (BC_FUNCC+2 > OP) = (OP < BC_FUNCC+2)
+  |  jumpt p0, >3			// If OP < BC_FUNCC+2: std func header, dispatch.
+  |  loadri TMP2, FRAME_PC(BASE)
+  |  andir CARG1, TMP2, #FRAME_TYPE
+  |  cmpeqi p0, CARG1, #0
+  |  jumpf p0, >3			// Trace stitching continuation?
+  |  // Set KBASE for Lua function below fast function.
+  |  addi CARG1, TMP2, #-4
+  |  loadri CARG1, #0(CARG1)		// CARG1 = previous bytecode ins
+  |  decode_RA8 CARG2, CARG1
+  |  sub CARG2, BASE, CARG2
+  |  loadri LFUNC:CARG1, FRAME_FUNC(CARG2)
+  |  loadri CARG2, LFUNC:CARG1->pc
+  |  loadri KBASE, PC2PROTO(k)(CARG2)
+  |3:
+  |  loadri RC, SAVE_MULTRES
+  |  loadri CARG3, FRAME_FUNC(BASE)	// Set CARG3 for FUNC* handlers (BC_FUNCC etc.)
+  |  addi RC, RC, #-8			// RC = MULTRES - 8
+  |  add RA, RA, BASE
+  |  jumpr TMP1
+  |
+  |5:  // Dispatch to static entry of original ins replaced by BC_JLOOP.
+  |  loadri TMP0, DISPATCH_J(trace)(DISPATCH)
+  |  decode_RD RC, INS
+  |  asli RC, RC, #2
+  |  add TMP0, TMP0, RC
+  |  loadri TRACE:TMP2, #0(TMP0)
+  |  loadri INS, TRACE:TMP2->startins
+  |  decode_OP OP, INS
+  |  asli TMP0, OP, #2
+  |  add TMP0, DISPATCH, TMP0
+  |  decode_RD RC, INS
+  |  loadri TMP1, GG_DISP2STATIC(TMP0)
+  |  decode_RA8 RA, INS
+  |  jumpr TMP1
+  |
+  |9:  // Error handling: negate error code and return.
+  |  tfrsi CARG2, #0
+  |  sub TMP0, CARG2, CRET1		// TMP0 = -CRET1 (positive error code)
+  |  storeri SAVE_MULTRES, TMP0
+  |  tfrsi CRET1, #LUA_YIELD
+  |  jump ->vm_return
+  |.endif
+  |
+  |// TValue *lj_vm_next(GCtab *t, uint32_t idx)
+  |// Next idx returned in CRET2 (r1).
+  |// Uses caller-saved regs only: r0-r5, r28.
+  |// Result pointer: for hash entries, returns Node* directly.
+  |// For array entries and end-of-iteration, uses [sp] as result buffer
+  |// (first 16 bytes of caller's frame, reserved by SPS_FIXED).
+  |// Layout: [sp+0..7] = value TValue, [sp+8..15] = key TValue.
+  |->vm_next:
+  |.if JIT
+  |  // CARG1(r0) = GCtab *t, CARG2(r1) = uint32_t idx
+  |  loadri CARG5, TAB:CARG1->array		// r4 = t->array
+  |  loadri CARG6, TAB:CARG1->asize		// r5 = t->asize
+  |  asli CARG3, CARG2, #3			// r2 = idx*8
+  |  add CARG3, CARG5, CARG3			// r2 = &array[idx]
+  |1:  // Traverse array part.
+  |  cmpgtu p0, CARG6, CARG2			// asize > idx? (unsigned)
+  |  jumpf p0, >5				// idx >= asize => go to hash part
+  |  loadri CARG4, #4(CARG3)			// Load type word (val.it).
+  |  checktp CARG4, ~LJ_TNIL
+  |  jumpf p0, >2				// Non-nil => found it.
+  |  // Skip nil entries.
+  |  addi CARG2, CARG2, #1
+  |  addi CARG3, CARG3, #8
+  |  jump <1
+  |2:  // Found non-nil entry in array part.
+  |  // CARG4 still has val.it from the checktp above.
+  |  // Copy value TValue to result buffer at [sp+0..7].
+  |  storeri #4(sp), CARG4			// Store val.it at sp+4.
+  |  loadri CARG4, #0(CARG3)			// Load val.lo.
+  |  storeri #0(sp), CARG4			// Store val.lo at sp+0.
+  |  // Store key = integer index at [sp+8..15].
+  |  storeri #8(sp), CARG2			// key.lo = idx (integer value).
+  |  tfrsi CARG4, #LJ_TISNUM
+  |  storeri #12(sp), CARG4			// key.it = LJ_TISNUM.
+  |  addi CRET2, CARG2, #1			// next idx
+  |  tfr CRET1, sp				// return pointer to result buffer
+  |  jumpr LR
+  |
+  |5:  // Traverse hash part.
+  |  loadri TMP, TAB:CARG1->hmask		// TMP = hmask
+  |  loadri CARG3, TAB:CARG1->node		// CARG3 = node base
+  |  sub CARG4, CARG2, CARG6			// CARG4 = idx - asize (hash index)
+  |  add CARG5, CARG6, TMP			// CARG5 = asize + hmask (last valid idx)
+  |  // Node size = sizeof(Node) = 24 bytes. Compute: CARG4 * 24.
+  |  // Use shift+add: n*24 = (n*3) << 3. n*3 = n + n*2.
+  |  asli TMP, CARG4, #1			// TMP = n*2
+  |  add CARG4, TMP, CARG4			// CARG4 = n*3
+  |  asli CARG4, CARG4, #3			// CARG4 = n*24
+  |  add CARG3, CARG3, CARG4			// CARG3 = node ptr
+  |6:
+  |  cmpgtu p0, CARG2, CARG5			// idx > last_idx? (unsigned)
+  |  jumpt p0, >9				// idx > last_idx => end of iteration
+  |  loadri CARG4, NODE:CARG3->val.it
+  |  checktp CARG4, ~LJ_TNIL
+  |  jumpf p0, >7				// Non-nil => found.
+  |  // Skip nil.
+  |  addi CARG2, CARG2, #1
+  |  addi CARG3, CARG3, #NODE_SIZEOF
+  |  jump <6
+  |7:  // Found non-nil entry in hash part.
+  |  // Return Node pointer directly (val at +0, key at +8).
+  |  addi CRET2, CARG2, #1			// next idx
+  |  tfr CRET1, CARG3				// pointer to Node (val TValue)
+  |  jumpr LR
+  |
+  |9:  // End of iteration. Return result buffer with nil key.
+  |  tfrsi CARG4, #-1
+  |  storeri #12(sp), CARG4			// key.it = LJ_TNIL (0xFFFFFFFF)
+  |  addi CRET2, CARG2, #1
+  |  tfr CRET1, sp				// return pointer to result buffer
+  |  jumpr LR
+  |.endif
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Math helper functions ----------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |// Soft-float 64-bit FP operations called from JIT code (v65+).
+  |// Uses standard C calling convention: doubles in R1:R0, R3:R2.
+  |
+  |// double lj_vm_floor(double x) - tail-calls C floor().
+  |->vm_floor:
+  |  allocframe sp, #8
+  |  call extern floor
+  |  deallocframe r31:r30, fp
+  |  jumpr lr
+  |
+  |// double lj_vm_ceil(double x) - tail-calls C ceil().
+  |->vm_ceil:
+  |  allocframe sp, #8
+  |  call extern ceil
+  |  deallocframe r31:r30, fp
+  |  jumpr lr
+  |
+  |// double lj_vm_trunc(double x) - tail-calls C trunc().
+  |->vm_trunc:
+  |.if JIT
+  |  allocframe sp, #8
+  |  call extern trunc
+  |  deallocframe r31:r30, fp
+  |  jumpr lr
+  |.endif
+  |
+  |// int32_t lj_vm_tobit(double x) - convert FP to bit (softfp).
+  |// Adds 2^52+2^51 to x and returns the low 32-bit word.
+  |->vm_tobit:
+  |  // CARG2:CARG1 = x (double in R1:R0).
+  |  // Load constant 2^52 + 2^51 = 0x4338000000000000.
+  |  tfrsi CARG3, #0
+  |  tfrsi32 CARG4, #0x43380000
+  |  allocframe sp, #8
+  |  storeri #0(sp), LR
+  |  call extern __hexagon_adddf3	// R1:R0 = x + 2^52+2^51
+  |  loadri LR, #0(sp)
+  |  deallocframe r31:r30, fp
+  |  // Return low word (R0) which is the tobit result.
+  |  jumpr lr
+  |
+  |// int lj_vm_cmpge(double a, double b) - compare a >= b.
+  |// Returns >= 0 if a >= b, > 0 if unordered (NaN).
+  |// Used for ISGE/ISGT where NaN must trigger the branch.
+  |->vm_cmpge:
+  |  // CARG2:CARG1 = a, CARG4:CARG3 = b.
+  |  // Strategy: call __unorddf2 first to check NaN.
+  |  // If unordered, return 1. Otherwise call __gedf2.
+  |  allocframe sp, #16
+  |  storerd #0(sp), CARG4:CARG3	// Save b.
+  |  storerd #8(sp), CARG2:CARG1	// Save a.
+  |  call extern __unorddf2	// Returns nonzero if NaN.
+  |  cmpeqi p0, CRET1, #0
+  |  jumpf p0, >1			// NaN detected, return 1.
+  |  loadrd CARG2:CARG1, #8(sp)	// Reload a.
+  |  loadrd CARG4:CARG3, #0(sp)	// Reload b.
+  |  call extern __gedf2	// Returns >= 0 if a >= b.
+  |  // CRET1 already has the correct result: >= 0 if a >= b, < 0 otherwise.
+  |  deallocframe r31:r30, fp
+  |  jumpr lr
+  |1:
+  |  tfrsi CRET1, #1			// Return 1 for NaN (unordered).
+  |  deallocframe r31:r30, fp
+  |  jumpr lr
+  |
+  |//-----------------------------------------------------------------------
+  |//-- FFI helper functions -----------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->cont_ffi_callback:		// Return from FFI callback.
+  |.if FFI
+  |  .type CTSTATE, CTState, TMP
+  |  loadri CTSTATE, DISPATCH_GL(ctype_state)(DISPATCH)
+  |  storeri L->base, BASE
+  |  storeri L->top, CARG4
+  |  storeri CTSTATE->L, L
+  |  tfr CARG1, CTSTATE
+  |  tfr CARG2, RA
+  |  call extern lj_ccallback_leave	// (CTState *cts, TValue *o)
+  |  loadri CTSTATE, DISPATCH_GL(ctype_state)(DISPATCH)	// Reload (TMP is caller-saved).
+  |  loadrd CARG2:CARG1, CTSTATE->cb.gpr[0]
+  |  jump ->vm_leave_unw
+  |.endif
+  |
+  |->vm_ffi_call:			// Call C function via FFI.
+  |  // Caveat: needs special frame unwinding, see below.
+  |  .if FFI
+  |  .type CCSTATE, CCallState, r17
+  |  allocframe sp, #8			// 8+8=16 total: [0-7]=r17:r16, [8-15]=FP:LR.
+  |  storerd #0(sp), r17:r16		// Save callee-saved regs.
+  |  tfr CCSTATE, CARG1		// Save CCallState* in r17 (callee-saved).
+  |  tfr r16, sp			// Save frame SP in r16 (callee-saved).
+  |  // Adjust stack for outgoing arguments.
+  |  loadri TMP, CCSTATE->spadj
+  |  sub sp, sp, TMP
+  |  // Copy stack slots from CCallState.stack[] to outgoing area.
+  |  loadrub CARG2, CCSTATE->nsp	// nsp = number of 4-byte stack slots.
+  |  cmpeqi p0, CARG2, #0
+  |  jumpt p0, >2
+  |  addi CARG3, CCSTATE, #offsetof(CCallState, stack)
+  |  asli CARG2, CARG2, #2		// nsp*4 = byte count.
+  |  add CARG4, CARG3, CARG2		// End pointer for source.
+  |  tfr TMP, sp			// Destination pointer.
+  |1:  // Copy loop.
+  |  loadri CARG2, #0(CARG3)
+  |  storeri #0(TMP), CARG2
+  |  addi CARG3, CARG3, #4
+  |  addi TMP, TMP, #4
+  |  cmpgtu p0, CARG4, CARG3		// More to copy? (src < end)
+  |  jumpt p0, <1
+  |2:
+  |  // Load function pointer and GPR arguments.
+  |  loadri TMP, CCSTATE->func
+  |  loadri CARG2, CCSTATE->gpr[1]
+  |  loadri CARG3, CCSTATE->gpr[2]
+  |  loadri CARG4, CCSTATE->gpr[3]
+  |  loadri CARG5, CCSTATE->gpr[4]
+  |  loadri CARG6, CCSTATE->gpr[5]
+  |  loadri CARG1, CCSTATE->gpr[0]	// Last: doesn't alias CCSTATE (r17).
+  |  callr TMP				// Call the C function.
+  |  // Store return values.
+  |  storeri CCSTATE->gpr[0], CRET1
+  |  storeri CCSTATE->gpr[1], CRET2
+  |  // Restore frame and return.
+  |  tfr sp, r16			// Restore SP to frame base.
+  |  loadrd r17:r16, #0(sp)		// Restore r17, r16.
+  |  deallocframe r31:r30, fp		// Restore FP, LR, SP.
+  |  jumpr lr
+  |  .endif
+  |
+  |->vm_ffi_callback:			// FFI callback entry.
+  |.if FFI
+  |  // Entry from callback mcode: R0-R5=C args (all preserved).
+  |  // R6=target (unused), R7=g (global_State*), R8=slot number.
+  |  // LR = return address to C caller.
+  |  saveregs
+  |  // R7 = g (global_State*). Get CTSTATE and DISPATCH.
+  |  loadri CTSTATE, GL:r7->ctype_state
+  |  addi DISPATCH, r7, #GG_G2DISP
+  |  // Save all GPR args to CTSTATE->cb.gpr[].
+  |  storeri CTSTATE->cb.gpr[0], CARG1	// R0 = 1st C arg.
+  |  storeri CTSTATE->cb.gpr[1], CARG2	// R1 = 2nd C arg.
+  |  storeri CTSTATE->cb.gpr[2], CARG3	// R2 = 3rd C arg.
+  |  storeri CTSTATE->cb.gpr[3], CARG4	// R3 = 4th C arg.
+  |  storeri CTSTATE->cb.gpr[4], CARG5	// R4 = 5th C arg.
+  |  storeri CTSTATE->cb.gpr[5], CARG6	// R5 = 6th C arg.
+  |  // Store slot number and stack pointer for stack-passed args.
+  |  storeri CTSTATE->cb.slot, r8		// slot from R8.
+  |  addi TMP, sp, #112			// Stack args start above our frame.
+  |  storeri CTSTATE->cb.stack, TMP
+  |  // Call lj_ccallback_enter(CTState *cts, void *cf).
+  |  tfr CARG1, CTSTATE
+  |  tfr CARG2, sp
+  |  storeri SAVE_PC, CTSTATE		// Any value outside of bytecode is ok.
+  |  call extern lj_ccallback_enter	// (CTState *cts, void *cf)
+  |  // Returns lua_State *.
+  |  tfr L, CRET1
+  |  storeri SAVE_L, L
+  |  loadri BASE, L->base
+  |  loadri RC, L->top
+  |  storeri L->cframe, sp
+  |  sub NARGS8:RC, RC, BASE
+  |  loadri LFUNC:CARG3, FRAME_FUNC(BASE)
+  |  mv_vmstate CARG2, INTERP
+  |  st_vmstate CARG2
+  |  ins_callt
+  |.endif
+  |
+  |//-----------------------------------------------------------------------
+  |//-- Helper functions ---------------------------------------------------
+  |//-----------------------------------------------------------------------
+  |
+  |->vm_profhook:			// Dispatch target for profiler hook.
+#if LJ_HASPROFILE
+  |  tfr CARG1, L
+  |  storeri L->base, BASE
+  |  tfr CARG2, PC
+  |  call extern lj_dispatch_profile	// (lua_State *L, const BCIns *pc)
+  |  // HOOK_PROFILE is off again, so re-dispatch to dynamic instruction.
+  |  loadri BASE, L->base
+  |  addi PC, PC, #-4
+  |  jump ->cont_nop
+#endif
+  |
+  |->vm_mod:				// FP modulo with Lua floored semantics.
+  |  // CARG2:CARG1 = a (double), CARG4:CARG3 = b (double).
+  |  // Returns floored modulo in CRET2:CRET1.
+  |  // Lua: a - floor(a/b) * b  =  fmod(a,b) + b if signs differ.
+  |  allocframe sp, #16
+  |  storerd #0(sp), CARG4:CARG3		// Save b.
+  |  call extern fmod				// CRET2:CRET1 = fmod(a, b).
+  |  // Check if result is +/-0.0: lo==0 && (hi<<1)==0.
+  |  cmpeqi p0, CRET1, #0
+  |  jumpf p0, >2
+  |  asli TMP, CRET2, #1
+  |  cmpeqi p0, TMP, #0
+  |  jumpt p0, >1				// +/-0 -> done, no adjustment.
+  |2:
+  |  // Check if sign(result) != sign(b): xor hi words, check bit 31.
+  |  loadri TMP, #4(sp)			// b hi word.
+  |  xor TMP, CRET2, TMP
+  |  cmpgti p0, TMP, #-1			// p0 = same sign (bit 31 clear)?
+  |  jumpt p0, >1				// Same sign → done.
+  |  // Signs differ: result += b.
+  |  loadrd CARG4:CARG3, #0(sp)		// Reload b.
+  |  call extern __hexagon_adddf3		// CRET2:CRET1 += b.
+  |1:
+  |  deallocframe r31:r30, fp
+  |  jumpr lr
+  |
+  |->vm_modi:			// Modulo with integer operands.
+  |  // CARG1 = a, CARG2 = b. Returns floored modulo in CRET1.
+  |  // Lua semantics: if r != 0 and signs differ, r += b.
+  |  allocframe sp, #16
+  |  storeri #0(sp), CARG1		// Save a to stack.
+  |  storeri #4(sp), CARG2		// Save b to stack.
+  |  call extern __hexagon_modsi3	// CRET1 = a % b (truncated).
+  |  // Adjust for Lua floored semantics.
+  |  loadri CARG2, #4(sp)		// Reload b.
+  |  loadri TMP, #0(sp)			// Reload a.
+  |  cmpeqi p0, CRET1, #0
+  |  jumpt p0, >1			// r == 0, done.
+  |  xor TMP, TMP, CARG2		// TMP = a ^ b
+  |  cmpgti p0, TMP, #-1		// p0 = (a^b) >= 0 (same sign)?
+  |  jumpt p0, >1			// Same sign, done.
+  |  add CRET1, CRET1, CARG2		// r += b (adjust for floor division).
+  |1:
+  |  deallocframe r31:r30, fp	// Use FP as base for deallocframe.
+  |  jumpr lr
+  |
+}
+
+/* Generate bytecode instruction handlers. */
+static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+{
+  int vk = 0;
+  |=>defop:
+
+  switch (op) {
+
+  /* -- Comparison ops ---------------------------------------------------- */
+
+  /* Remember: all ops branch for a true comparison, fall through otherwise. */
+
+  case BC_ISLT: case BC_ISGE: case BC_ISLE: case BC_ISGT:
+    |  // RA = src1*8, RC = src2, JMP with RC = target
+    |  asli RC, RC, #3
+    |  add RA, RA, BASE
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  loadruh RB, #2(PC)
+    |  add RC, RC, BASE
+    |  loadrd CARG4:CARG3, #0(RC)
+    |  addi PC, PC, #4
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RB, PC, TMP
+    |  tfrsi TMP, #LJ_TISNUM
+    |  cmpeq p0, CARG2, TMP
+    |  jumpf p0, >3
+    |  cmpeq p0, CARG4, TMP
+    |  jumpf p0, >4
+    |  // Both are integers - compare them
+    if (op == BC_ISLT) {
+      |  cmpgt p0, CARG3, CARG1	// p0 = (src2 > src1) i.e. (src1 < src2)
+      |  jumpf p0, >1			// Skip branch if NOT (src1 < src2)
+    } else if (op == BC_ISGE) {
+      |  cmpgt p0, CARG3, CARG1	// p0 = (src2 > src1) i.e. (src1 < src2)
+      |  jumpt p0, >1			// Skip branch if (src1 < src2) i.e. NOT (src1 >= src2)
+    } else if (op == BC_ISLE) {
+      |  cmpgt p0, CARG1, CARG3	// p0 = (src1 > src2)
+      |  jumpt p0, >1			// Skip branch if (src1 > src2) i.e. NOT (src1 <= src2)
+    } else {
+      |  cmpgt p0, CARG1, CARG3	// p0 = (src1 > src2)
+      |  jumpf p0, >1			// Skip branch if NOT (src1 > src2)
+    }
+    |  tfr PC, RB
+    |1:
+    |  ins_next
+    |
+    |3:  // First arg (CARG2:CARG1) is not an integer.
+    |  cmpgtu p0, CARG2, TMP		// p0 = first is GC type (not a number).
+    |  jumpt p0, ->vmeta_comp
+    |  // First arg is a double. Check second arg type.
+    |  cmpeq p0, CARG4, TMP		// Second arg is integer?
+    |  jumpt p0, >8
+    |  cmpgtu p0, CARG4, TMP		// Second arg is GC type?
+    |  jumpt p0, ->vmeta_comp
+    |  jump >5				// Both are doubles.
+    |
+    |8:  // First is double (at RA), second is integer. Convert second to double.
+    |  tfr CARG1, CARG3			// Integer value for conversion.
+    |  call extern __floatsidf
+    |  tfr CARG3, CARG1			// Converted double lo.
+    |  tfr CARG4, CARG2			// Converted double hi.
+    |  loadrd CARG2:CARG1, #0(RA)	// Reload first arg (double) from memory.
+    |  jump >5
+    |
+    |4:  // First arg is integer, second is NOT integer.
+    |  cmpgtu p0, CARG4, TMP		// Second arg is GC type?
+    |  jumpt p0, ->vmeta_comp
+    |  // First is integer, second is double. Convert first to double.
+    |  // CARG1 already has the integer value.
+    |  call extern __floatsidf
+    |  // Result in CARG2:CARG1. Reload second from memory.
+    |  loadrd CARG4:CARG3, #0(RC)
+    |
+    |5:  // Both doubles: CARG2:CARG1 = first, CARG4:CARG3 = second.
+    if (op == BC_ISLT || op == BC_ISLE) {
+      // For a < b or a <= b: compute gtdf2(b, a). Swap arguments.
+      |  tfr TMP0, CARG1
+      |  tfr TMP1, CARG2
+      |  tfr CARG1, CARG3
+      |  tfr CARG2, CARG4
+      |  tfr CARG3, TMP0
+      |  tfr CARG4, TMP1
+    }
+    if (op == BC_ISLT || op == BC_ISLE) {
+      // NaN → return -1 → condition FALSE → don't take branch (correct for LT/LE).
+      |  call extern __gtdf2
+    } else {
+      // NaN → return 1 → condition TRUE → take branch (correct for GE/GT).
+      |  call extern lj_vm_cmpge
+    }
+    if (op == BC_ISLT || op == BC_ISGT) {
+      |  cmpgti p0, CRET1, #0		// p0 = comparison true (result > 0).
+    } else {
+      |  cmpgti p0, CRET1, #-1		// p0 = comparison true (result >= 0).
+    }
+    |  jumpf p0, <1			// Not true → don't branch, go to ins_next.
+    |  tfr PC, RB			// True → take branch.
+    |  jump <1
+    break;
+
+  case BC_ISEQV: case BC_ISNEV:
+    vk = op == BC_ISEQV;
+    |  // RA = src1*8, RC = src2, JMP with RC = target
+    |  asli RC, RC, #3
+    |  add RA, RA, BASE
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  loadruh RB, #2(PC)
+    |  add RC, RC, BASE
+    |  loadrd CARG4:CARG3, #0(RC)
+    |  addi PC, PC, #4
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RB, PC, TMP
+    |  // Check if both are numbers (int or float: itype <= LJ_TISNUM unsigned).
+    |  tfrsi TMP, #LJ_TISNUM
+    |  cmpgtu p0, CARG2, TMP			// p0 = first NOT a number.
+    |  jumpt p0, >7
+    |  cmpgtu p0, CARG4, TMP			// p0 = second NOT a number.
+    |  jumpt p0, >7
+    if (vk) {
+      |  jump ->BC_ISEQN_Z
+    } else {
+      |  jump ->BC_ISNEN_Z
+    }
+    |
+    |7:  // Either or both types are not numbers
+    |.if FFI
+    |  tfrsi TMP, #LJ_TCDATA
+    |  cmpeq p0, CARG2, TMP
+    |  jumpt p0, ->vmeta_equal_cd		// First operand is cdata? -> metamethod.
+    |  cmpeq p0, CARG4, TMP
+    |  jumpt p0, ->vmeta_equal_cd		// Second operand is cdata? -> metamethod.
+    |.endif
+    |  // Compare types
+    |  cmpeq p0, CARG2, CARG4
+    |  jumpf p0, >2				// Not the same type?
+    |  // Same type - check if primitive (nil, false, true).
+    |  // nil(-1)+3=2, false(-2)+3=1, true(-3)+3=0; all others wrap to large unsigned.
+    |  addi TMP, CARG2, #3
+    |  cmpgtui p0, TMP, #2			// p0 = NOT primitive.
+    |  jumpf p0, >1				// Jump when IS primitive.
+    |
+    |  // Same types and not primitive - compare GCobj/pvalue
+    |  cmpeq p0, CARG1, CARG3
+    if (vk) {
+      |  jumpf p0, >3				// Different GCobjs or pvalues?
+      |1:  // Branch if same.
+      |  tfr PC, RB
+      |2:  // Different.
+      |  ins_next
+      |3:
+      |  // ud(-13)+13=0, tab(-12)+13=1; all others > 1 unsigned.
+      |  addi TMP, CARG2, #13
+      |  cmpgtui p0, TMP, #1			// p0 = NOT table/ud.
+      |  jumpt p0, <2				// Different and not table/ud?
+    } else {
+      |  jumpt p0, >1				// Same GCobjs or pvalues?
+      |  // ud(-13)+13=0, tab(-12)+13=1; all others > 1 unsigned.
+      |  addi TMP, CARG2, #13
+      |  cmpgtui p0, TMP, #1			// p0 = NOT table/ud.
+      |  jumpt p0, >2				// Different and not table/ud?
+    }
+    |  // Different tables or userdatas - check __eq metamethod.
+    |  loadri TAB:TMP, TAB:CARG1->metatable
+    |  cmpeqi p0, TAB:TMP, #0
+    if (vk) {
+      |  jumpt p0, <2				// No metatable?
+    } else {
+      |  jumpt p0, >2				// No metatable?
+    }
+    |  loadrub TMP0, TAB:TMP->nomm
+    |  tfrsi TMP1, #1<<MM_eq
+    |  and TMP0, TMP0, TMP1
+    |  tfr CARG2, CARG1			// CARG2 = GCobj *o1 for lj_meta_equal.
+    |  tfrsi CARG4, #1-vk			// CARG4 = ne flag (0 for eq, 1 for ne).
+    |  cmpeqi p0, TMP0, #0
+    |  jumpt p0, ->vmeta_equal			// Has __eq metamethod?
+    if (vk) {
+      |  jump <2
+    } else {
+      |  tfrsi CARG4, #1
+      |  tfr CARG2, CARG1
+      |2:  // Branch if different.
+      |  tfr PC, RB
+      |1:  // Same.
+      |  ins_next
+    }
+    break;
+
+  case BC_ISEQS: case BC_ISNES:
+    vk = op == BC_ISEQS;
+    |  // RA = src*8, RC = str_const (~), JMP with RC = target
+    |  addi TMP, RC, #0
+    |  tfrsi TMP0, #-1
+    |  xor RC, TMP, TMP0  // mvn RC, RC
+    |  add RA, RA, BASE
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  loadruh RB, #2(PC)
+    |  asli TMP, RC, #2
+    |  load_idx_ri STR:CARG3, KBASE, TMP
+    |  addi PC, PC, #4
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RB, PC, TMP
+    |  tfrsi TMP, #LJ_TSTR
+    |  cmpeq p0, CARG2, TMP
+    |.if FFI
+    |  jumpf p0, >7
+    |  cmpeq p0, CARG1, CARG3
+    |.else
+    |  jumpf p0, >1
+    |  cmpeq p0, CARG1, CARG3
+    |  jumpf p0, >1
+    |.endif
+    if (vk) {
+      |  jumpf p0, >1			// Skip branch when not equal.
+      |  tfr PC, RB			// Equal → take branch.
+      |1:
+    } else {
+      |1:
+      |  jumpt p0, >2			// Skip branch when equal.
+      |  tfr PC, RB			// Not equal → take branch.
+      |2:
+    }
+    |  ins_next
+    |
+    |.if FFI
+    |7:
+    |  tfrsi TMP, #LJ_TCDATA
+    |  cmpeq p0, CARG2, TMP
+    |  jumpf p0, <1
+    |  jump ->vmeta_equal_cd
+    |.endif
+    break;
+
+  case BC_ISEQN: case BC_ISNEN:
+    vk = op == BC_ISEQN;
+    |  // RA = src*8, RC = num_const (~), JMP with RC = target
+    |  asli RC, RC, #3
+    |  add RA, RA, BASE
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  loadruh RB, #2(PC)
+    |  add RC, RC, KBASE
+    |  loadrd CARG4:CARG3, #0(RC)
+    |  addi PC, PC, #4
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RB, PC, TMP
+    if (vk) {
+      |->BC_ISEQN_Z:
+    } else {
+      |->BC_ISNEN_Z:
+    }
+    |  tfrsi TMP, #LJ_TISNUM
+    |  cmpeq p0, CARG2, TMP
+    |  jumpf p0, >3
+    |  cmpeq p0, CARG4, TMP
+    |  jumpf p0, >4
+    |  // Both integers
+    |  cmpeq p0, CARG1, CARG3
+    if (vk) {
+      |  jumpf p0, >1
+      |  tfr PC, RB
+      |1:
+    } else {
+      |1:
+      |  jumpt p0, >2
+      |  tfr PC, RB
+      |2:
+    }
+    |  ins_next
+    |
+    |3:  // CARG2:CARG1 not integer
+    |  tfrsi TMP, #LJ_TISNUM
+    |.if FFI
+    |  cmpgtu p0, CARG2, TMP			// Unsigned: not a number?
+    |  jumpt p0, >7
+    |.else
+    if (!vk) {
+      |  cmpgtu p0, CARG2, TMP			// Unsigned: not a number?
+      |  jumpf p0, >8			// IS a number → check CARG4 type.
+      |  tfr PC, RB			// NOT a number → take branch.
+      |  ins_next
+      |8:
+    } else {
+      |  cmpgtu p0, CARG2, TMP			// Unsigned: not a number?
+      |  jumpt p0, <1
+    }
+    |.endif
+    |  // CARG2:CARG1 is num, check CARG4
+    |  tfrsi TMP, #LJ_TISNUM
+    |  cmpeq p0, CARG4, TMP
+    |  jumpt p0, >5			// Second is integer -> convert.
+    |  jump >6				// Both doubles -> compare directly.
+    |
+    |4:  // First is integer, second is double -> convert first.
+    |  tfr TMP0, CARG3			// Save second arg.
+    |  tfr TMP1, CARG4
+    |  // CARG1 already has integer value in R0.
+    |  storeri L->base, BASE
+    |  storeri SAVE_PC, PC
+    |  call extern __floatsidf	// int32 -> double in R1:R0.
+    |  tfr CARG3, TMP0			// Restore second arg.
+    |  tfr CARG4, TMP1
+    |  jump >6
+    |
+    |5:  // First is double, second is integer -> convert second.
+    |  tfr TMP0, CARG1			// Save first arg.
+    |  tfr TMP1, CARG2
+    |  tfr CARG1, CARG3			// Integer value to R0.
+    |  storeri L->base, BASE
+    |  storeri SAVE_PC, PC
+    |  call extern __floatsidf	// int32 -> double in R1:R0.
+    |  tfr CARG3, CARG1			// Converted double -> second arg.
+    |  tfr CARG4, CARG2
+    |  tfr CARG1, TMP0			// Restore first arg.
+    |  tfr CARG2, TMP1
+    |
+    |6:  // Both doubles (or converted) -> compare.
+    |  storeri L->base, BASE
+    |  storeri SAVE_PC, PC
+    |  call extern __eqdf2
+    if (vk) {
+      |  cmpeqi p0, CRET1, #0
+      |  jumpf p0, <1
+      |  tfr PC, RB
+    } else {
+      |  cmpeqi p0, CRET1, #0
+      |  jumpt p0, <1
+      |  tfr PC, RB
+    }
+    |  jump <1
+    |
+    |.if FFI
+    |7:
+    |  tfrsi TMP, #LJ_TCDATA
+    |  cmpeq p0, CARG2, TMP
+    |  jumpf p0, <1
+    |  jump ->vmeta_equal_cd
+    |.endif
+    break;
+
+  case BC_ISEQP: case BC_ISNEP:
+    vk = op == BC_ISEQP;
+    |  // RA = src*8, RC = primitive_type (~), JMP with RC = target
+    |  add RA, RA, BASE
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  loadruh RB, #2(PC)
+    |  addi PC, PC, #4
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP  // mvn RC, RC
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RB, PC, TMP
+    |.if FFI
+    |  tfrsi TMP, #LJ_TCDATA
+    |  cmpeq p0, CARG2, TMP
+    |  jumpt p0, ->vmeta_equal_cd
+    |.endif
+    |  cmpeq p0, CARG2, RC
+    if (vk) {
+      |  jumpf p0, >1
+      |  tfr PC, RB
+      |1:
+    } else {
+      |  jumpt p0, >1
+      |  tfr PC, RB
+      |1:
+    }
+    |  ins_next
+    break;
+
+  /* -- Unary test and copy ops ------------------------------------------- */
+
+  case BC_ISTC: case BC_ISFC: case BC_IST: case BC_ISF:
+    |  // RA = dst*8 or unused, RC = src, JMP with RC = target
+    |  asli RC, RC, #3
+    |  add RC, RC, BASE
+    |  loadruh RB, #2(PC)
+    |  loadrd CARG2:CARG1, #0(RC)
+    |  addi PC, PC, #4
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RB, PC, TMP
+    |  // Truthy check: false(0xFFFFFFFE)+2=0, nil(0xFFFFFFFF)+2=1, all else >1.
+    |  addi TMP, CARG2, #2
+    |  cmpgtui p0, TMP, #1		// p0 = truthy (not nil and not false).
+    if (op == BC_ISTC || op == BC_IST) {
+      |  jumpf p0, >1			// Not truthy: skip branch.
+      |  tfr PC, RB
+      if (op == BC_ISTC) {
+	|  add TMP, RA, BASE
+	|  storerd #0(TMP), CARG2:CARG1
+      }
+      |1:
+    } else {
+      |  jumpt p0, >1			// Truthy: skip branch.
+      |  tfr PC, RB
+      if (op == BC_ISFC) {
+	|  add TMP, RA, BASE
+	|  storerd #0(TMP), CARG2:CARG1
+      }
+      |1:
+    }
+    |  ins_next
+    break;
+
+  /* -- Unary ops --------------------------------------------------------- */
+
+  case BC_MOV:
+    |  // RA = dst*8, RC = src
+    |  asli RC, RC, #3
+    |  ins_next1
+    |  add TMP, RC, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    break;
+  case BC_NOT:
+    |  // RA = dst*8, RC = src
+    |  asli RC, RC, #3
+    |  ins_next1
+    |  add TMP, RC, BASE
+    |  loadri CARG1, #4(TMP)
+    |  add RA, RA, BASE
+    |  ins_next2
+    |  // Truthy check: false(-2)+2=0, nil(-1)+2=1, all truthy > 1 unsigned.
+    |  addi TMP, CARG1, #2
+    |  cmpgtui p0, TMP, #1			// p0 = truthy.
+    |  jumpf p0, >1				// Jump when falsy -> result is true.
+    |  tfrsi CARG2, #LJ_TFALSE
+    |  jump >2
+    |1:
+    |  tfrsi CARG2, #LJ_TTRUE
+    |2:
+    |  storeri #4(RA), CARG2
+    |  ins_next3
+    break;
+  case BC_UNM:
+    |  // RA = dst*8, RC = src
+    |  asli RC, RC, #3
+    |  add TMP, RC, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  ins_next1
+    |  ins_next2
+    |  checkint CARG2, >2
+    |  // Integer path: check for special cases.
+    |  cmpeqi p0, CARG1, #0
+    |  jumpt p0, >3			// Input == 0 -> produce -0.0.
+    |  tfrsi32 TMP, #0x80000000
+    |  cmpeq p0, CARG1, TMP
+    |  jumpt p0, ->vmeta_unm		// Input == INT_MIN -> metamethod.
+    |  // Negate integer. CARG2 (TISNUM tag) is unchanged.
+    |  tfrsi TMP, #0
+    |  sub CARG1, TMP, CARG1
+    |1:
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    |2:  // Non-integer: check if it's a number (itype < LJ_TISNUM).
+    |  tfrsi TMP, #LJ_TISNUM
+    |  cmpgtu p0, CARG2, TMP		// Unsigned: non-number types > LJ_TISNUM.
+    |  jumpt p0, ->vmeta_unm
+    |  // Double: flip sign bit in hi word.
+    |  tfrsi32 TMP, #0x80000000
+    |  xor CARG2, CARG2, TMP
+    |  jump <1
+    |3:  // Input == 0: produce -0.0 (hi=0x80000000, lo=0).
+    |  tfrsi32 CARG2, #0x80000000
+    |  tfrsi CARG1, #0
+    |  jump <1
+    break;
+  case BC_LEN:
+    |  // RA = dst*8, RC = src
+    |  asli RC, RC, #3
+    |  add TMP, RC, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  checkstr CARG2, >2
+    |  loadri CARG1, STR:CARG1->len
+    |1:
+    |  tfrsi CARG2, #LJ_TISNUM
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    |2:
+    |  checktab CARG2, ->vmeta_len
+#if LJ_52
+    |  loadri TAB:CARG3, TAB:CARG1->metatable
+    |  cmpeqi p0, TAB:CARG3, #0
+    |  jumpf p0, >9
+    |3:
+#endif
+    |->BC_LEN_Z:
+    |  tfr CARG1, TAB:CARG1
+    |  tfr TMP2, BASE
+    |  storeri L->base, BASE
+    |  call extern lj_tab_len
+    |  tfr BASE, TMP2
+    |  jump <1
+#if LJ_52
+    |9:
+    |  loadrub CARG4, TAB:CARG3->nomm
+    |  tfrsi TMP, #1<<MM_len
+    |  and CARG4, CARG4, TMP
+    |  cmpeqi p0, CARG4, #0
+    |  jumpf p0, <3			// nomm bit set: no __len, use lj_tab_len.
+    |  jump ->vmeta_len			// nomm bit clear: might have __len.
+#endif
+    break;
+
+  /* -- Binary ops -------------------------------------------------------- */
+
+  // For arithmetic ops on Hexagon (softfp), we need extensive C call usage
+  case BC_ADDVN: case BC_ADDNV: case BC_ADDVV:
+  case BC_SUBVN: case BC_SUBNV: case BC_SUBVV:
+  case BC_MULVN: case BC_MULNV: case BC_MULVV:
+  case BC_DIVVN: case BC_DIVNV: case BC_DIVVV:
+  case BC_MODVN: case BC_MODNV: case BC_MODVV:
+    vk = ((int)op - BC_ADDVN) / (BC_ADDNV-BC_ADDVN);
+    |  decode_RB8 RB, INS
+    |  decode_RC8 RC, INS
+    |  // RA = dst*8, RB = src1*8, RC = src2*8 | num_const*8
+    switch (vk) {
+    case 0:
+      |  add TMP, RB, BASE
+      |  loadrd CARG2:CARG1, #0(TMP)
+      |  add TMP, RC, KBASE
+      |  loadrd CARG4:CARG3, #0(TMP)
+      break;
+    case 1:
+      |  add TMP, RC, KBASE
+      |  loadrd CARG2:CARG1, #0(TMP)
+      |  add TMP, RB, BASE
+      |  loadrd CARG4:CARG3, #0(TMP)
+      break;
+    default:
+      |  add TMP, RB, BASE
+      |  loadrd CARG2:CARG1, #0(TMP)
+      |  add TMP, RC, BASE
+      |  loadrd CARG4:CARG3, #0(TMP)
+      break;
+    }
+    |  // Check if both are integers
+    |  tfrsi TMP, #LJ_TISNUM
+    |  cmpeq p0, CARG2, TMP
+    |  jumpf p0, >5
+    |  cmpeq p0, CARG4, TMP
+    |  jumpf p0, >5
+    |  // Integer arithmetic
+    switch ((int)op % (BC_ADDNV-BC_ADDVN)) {
+    case BC_ADDVN % (BC_ADDNV-BC_ADDVN):
+      |  add TMP, CARG1, CARG3
+      |  // Overflow check: (a ^ result) & (b ^ result) < 0 means overflow.
+      |  xor TMP0, CARG1, TMP
+      |  xor TMP1, CARG3, TMP
+      |  and TMP0, TMP0, TMP1
+      |  cmpgti p0, TMP0, #-1	// p0 = (TMP0 >= 0), no overflow.
+      |  jumpf p0, >7		// Overflow: fall back to vmeta_arith.
+      |  tfr CARG1, TMP
+      break;
+    case BC_SUBVN % (BC_ADDNV-BC_ADDVN):
+      |  sub TMP, CARG1, CARG3
+      |  // Overflow check for sub: (a ^ b) & (a ^ result) < 0 means overflow.
+      |  xor TMP0, CARG1, CARG3
+      |  xor TMP1, CARG1, TMP
+      |  and TMP0, TMP0, TMP1
+      |  cmpgti p0, TMP0, #-1
+      |  jumpf p0, >7
+      |  tfr CARG1, TMP
+      break;
+    case BC_MULVN % (BC_ADDNV-BC_ADDVN):
+      |  // 64-bit widening multiply to detect overflow.
+      |  mpy r5:r4, CARG1, CARG3
+      |  asri TMP, r4, #31
+      |  cmpeq p0, TMP, r5	// High word == sign extension of low?
+      |  jumpf p0, >7		// Overflow: fall back to vmeta_arith.
+      |  tfr CARG1, r4
+      break;
+    case BC_DIVVN % (BC_ADDNV-BC_ADDVN):
+      |  // Integer division not directly supported — vmeta_arith converts to FP.
+      |  jump >7
+      break;
+    case BC_MODVN % (BC_ADDNV-BC_ADDVN):
+      |  cmpeqi p0, CARG3, #0
+      |  jumpt p0, >7		// Div by zero → vmeta_arith.
+      |  tfr CARG2, CARG3	// vm_modi expects (CARG1=a, CARG2=b).
+      |  storeri L->base, BASE
+      |  storeri SAVE_PC, PC
+      |  call ->vm_modi
+      |  tfrsi CARG2, #LJ_TISNUM
+      break;
+    }
+    |4:
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    |5:  // FP variant - both operands must be doubles (not integers).
+    |  // Use >= LJ_TISNUM to reject both integers and non-numbers.
+    |  tfrsi TMP, #(LJ_TISNUM-1)
+    |  cmpgtu p0, CARG2, TMP	// CARG2 >= LJ_TISNUM → not a double
+    |  jumpt p0, >7
+    |  cmpgtu p0, CARG4, TMP
+    |  jumpt p0, >7
+    |  // Call softfp function.
+    |  storeri L->base, BASE
+    |  storeri SAVE_PC, PC
+    switch ((int)op % (BC_ADDNV-BC_ADDVN)) {
+    case BC_ADDVN % (BC_ADDNV-BC_ADDVN):
+      |  call extern __hexagon_adddf3
+      break;
+    case BC_SUBVN % (BC_ADDNV-BC_ADDVN):
+      |  call extern __hexagon_subdf3
+      break;
+    case BC_MULVN % (BC_ADDNV-BC_ADDVN):
+      |  call extern __hexagon_muldf3
+      break;
+    case BC_DIVVN % (BC_ADDNV-BC_ADDVN):
+      |  call extern __hexagon_divdf3
+      break;
+    case BC_MODVN % (BC_ADDNV-BC_ADDVN):
+      |  call ->vm_mod
+      break;
+    }
+    |  // Softfp result is in CRET2:CRET1 = CARG2:CARG1 (R1:R0) = double.
+    |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+    |  cmpeqi p0, CARG2, #-1
+    |  jumpf p0, <4
+    |  tfrsi CARG1, #0
+    |  tfrsi32 CARG2, #0xFFF80000	// Canonical NaN hi word.
+    |  jump <4
+    |7:  // Metamethod fallback (also reached by integer overflow/div)
+    switch (vk) {
+    case 0:
+      |  jump ->vmeta_arith_vn
+      break;
+    case 1:
+      |  jump ->vmeta_arith_nv
+      break;
+    default:
+      |  jump ->vmeta_arith_vv
+      break;
+    }
+    break;
+
+  case BC_POW:
+    |  decode_RB8 RB, INS
+    |  decode_RC8 RC, INS
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  add TMP, RC, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)
+    |  // Both operands must be doubles (reject integers and non-numbers).
+    |  tfrsi TMP, #(LJ_TISNUM-1)
+    |  cmpgtu p0, CARG2, TMP
+    |  jumpt p0, ->vmeta_arith_vv
+    |  cmpgtu p0, CARG4, TMP
+    |  jumpt p0, ->vmeta_arith_vv
+    |  storeri L->base, BASE
+    |  storeri SAVE_PC, PC
+    |  call extern pow
+    |  // Canonicalize NaN: Hexagon softfp produces 0xFFFFFFFF_FFFFFFFF.
+    |  cmpeqi p0, CARG2, #-1
+    |  jumpf p0, >1
+    |  tfrsi CARG1, #0
+    |  tfrsi32 CARG2, #0xFFF80000	// Canonical NaN hi word.
+    |1:
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    break;
+
+  case BC_CAT:
+    |  decode_RB8 RC, INS
+    |  decode_RC8 RB, INS
+    |  // RA = dst*8, RC = src_start*8, RB = src_end*8
+    |  sub CARG3, RB, RC
+    |  storeri L->base, BASE
+    |  add CARG2, BASE, RB
+    |->BC_CAT_Z:
+    |  tfr CARG1, L
+    |  storeri SAVE_PC, PC
+    |  lsri CARG3, CARG3, #3
+    |  call extern lj_meta_cat
+    |  loadri BASE, L->base
+    |  cmpeqi p0, CRET1, #0
+    |  jumpf p0, ->vmeta_binop
+    |  add TMP, RC, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG4:CARG3
+    |  ins_next3
+    break;
+
+  /* -- Constant ops ------------------------------------------------------ */
+
+  case BC_KSTR:
+    |  // RA = dst*8, RC = str_const (~)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP  // mvn RC, RC
+    |  ins_next1
+    |  asli TMP, RC, #2
+    |  load_idx_ri CARG1, KBASE, TMP
+    |  tfrsi CARG2, #LJ_TSTR
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    break;
+  case BC_KCDATA:
+    |.if FFI
+    |  // RA = dst*8, RC = cdata_const (~)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP  // mvn RC, RC
+    |  ins_next1
+    |  asli TMP, RC, #2
+    |  load_idx_ri CARG1, KBASE, TMP
+    |  tfrsi CARG2, #LJ_TCDATA
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    |.endif
+    break;
+  case BC_KSHORT:
+    |  // RA = dst*8, RC = int16_literal (sign extended)
+    |  asri CARG1, INS, #16  // Sign extend RD field.
+    |  tfrsi CARG2, #LJ_TISNUM
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    break;
+  case BC_KNUM:
+    |  // RA = dst*8, RC = num_const
+    |  asli RC, RC, #3
+    |  ins_next1
+    |  add TMP, RC, KBASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    break;
+  case BC_KPRI:
+    |  // RA = dst*8, RC = primitive_type (~)
+    |  add RA, RA, BASE
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP  // mvn RC, RC
+    |  ins_next1
+    |  ins_next2
+    |  storeri #4(RA), RC
+    |  ins_next3
+    break;
+  case BC_KNIL:
+    |  // RA = base*8, RC = end
+    |  add RA, RA, BASE
+    |  asli TMP0, RC, #3
+    |  add RC, BASE, TMP0
+    |  tfrsi CARG1, #LJ_TNIL
+    |  storeri #4(RA), CARG1
+    |  addi RA, RA, #8
+    |1:
+    |  storeri #4(RA), CARG1
+    |  cmpgtu p0, RC, RA
+    |  jumpf p0, >2
+    |  addi RA, RA, #8
+    |  jump <1
+    |2:
+    |  ins_next_
+    break;
+
+  /* -- Upvalue and function ops ------------------------------------------ */
+
+  case BC_UGET:
+    |  // RA = dst*8, RC = uvnum
+    |  loadri LFUNC:CARG2, FRAME_FUNC(BASE)
+    |  asli TMP, RC, #2
+    |  addi TMP, TMP, #offsetof(GCfuncL, uvptr)
+    |  add TMP, LFUNC:CARG2, TMP
+    |  loadri UPVAL:CARG2, #0(TMP)
+    |  loadri CARG2, UPVAL:CARG2->v
+    |  loadrd CARG4:CARG3, #0(CARG2)
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG4:CARG3
+    |  ins_next3
+    break;
+
+  case BC_USETV:
+    |  // RA = uvnum*8, RC = src
+    |  loadri LFUNC:CARG2, FRAME_FUNC(BASE)
+    |  lsri TMP, RA, #1
+    |  addi TMP, TMP, #offsetof(GCfuncL, uvptr)
+    |  add TMP, LFUNC:CARG2, TMP
+    |  asli TMP0, RC, #3
+    |  loadri UPVAL:CARG2, #0(TMP)
+    |  add TMP0, TMP0, BASE
+    |  loadrd CARG4:CARG3, #0(TMP0)
+    |  loadrub RB, UPVAL:CARG2->marked
+    |  loadrub RC, UPVAL:CARG2->closed
+    |  loadri CARG2, UPVAL:CARG2->v
+    |  storerd #0(CARG2), CARG4:CARG3	// Always store the value.
+    |  tfrsi TMP, #LJ_GC_BLACK
+    |  and TMP, RB, TMP
+    |  addi RB, CARG4, #-(LJ_TNUMX+1)
+    |  cmpeqi p0, TMP, #0
+    |  jumpt p0, >1			// Not black: skip barrier.
+    |  cmpeqi p0, RC, #0
+    |  jumpt p0, >1			// Not closed: skip barrier.
+    |  // Check if new value is collectable (unsigned range check).
+    |  cmpgtui p0, RB, #(LJ_TISGCV-LJ_TNUMX-2)
+    |  jumpt p0, >1
+    |  loadrub RC, GCOBJ:CARG3->gch.marked
+    |  tfrsi TMP, #LJ_GC_WHITES
+    |  and RC, RC, TMP
+    |  cmpeqi p0, RC, #0
+    |  jumpt p0, >1
+    |  // Crossed a write barrier. Move the barrier forward.
+    |  addi CARG1, DISPATCH, #GG_DISP2G
+    |  tfr TMP2, BASE
+    |  storeri L->base, BASE
+    |  call extern lj_gc_barrieruv	// (global_State *g, TValue *tv)
+    |  tfr BASE, TMP2
+    |1:
+    |  ins_next
+    break;
+
+  case BC_USETS:
+    |  // RA = uvnum*8, RC = str_const (~)
+    |  loadri LFUNC:CARG2, FRAME_FUNC(BASE)
+    |  lsri TMP, RA, #1
+    |  addi TMP, TMP, #offsetof(GCfuncL, uvptr)
+    |  tfrsi TMP0, #-1
+    |  xor RC, RC, TMP0
+    |  add TMP, LFUNC:CARG2, TMP
+    |  loadri UPVAL:CARG2, #0(TMP)
+    |  asli TMP, RC, #2
+    |  load_idx_ri STR:CARG3, KBASE, TMP
+    |  loadrub RB, UPVAL:CARG2->marked
+    |  loadrub RC, UPVAL:CARG2->closed
+    |  loadri CARG2, UPVAL:CARG2->v
+    |  tfrsi CARG4, #LJ_TSTR
+    |  tfrsi TMP, #LJ_GC_BLACK
+    |  and TMP, RB, TMP
+    |  loadrub RB, STR:CARG3->marked
+    |  storerd #0(CARG2), CARG4:CARG3
+    |  cmpeqi p0, TMP, #0
+    |  jumpt p0, >1
+    |  tfrsi TMP, #LJ_GC_WHITES
+    |  and RB, RB, TMP
+    |  cmpeqi p0, RB, #0
+    |  jumpt p0, >1
+    |  cmpeqi p0, RC, #0
+    |  jumpt p0, >1
+    |  addi CARG1, DISPATCH, #GG_DISP2G
+    |  tfr TMP2, BASE
+    |  storeri L->base, BASE
+    |  call extern lj_gc_barrieruv	// (global_State *g, TValue *tv)
+    |  tfr BASE, TMP2
+    |1:
+    |  ins_next
+    break;
+
+  case BC_USETN:
+    |  // RA = uvnum*8, RC = num_const
+    |  loadri LFUNC:CARG2, FRAME_FUNC(BASE)
+    |  lsri TMP, RA, #1
+    |  addi TMP, TMP, #offsetof(GCfuncL, uvptr)
+    |  asli TMP0, RC, #3
+    |  add TMP, LFUNC:CARG2, TMP
+    |  loadri UPVAL:CARG2, #0(TMP)
+    |  add TMP0, TMP0, KBASE
+    |  loadrd CARG4:CARG3, #0(TMP0)
+    |  loadri CARG2, UPVAL:CARG2->v
+    |  ins_next1
+    |  ins_next2
+    |  storerd #0(CARG2), CARG4:CARG3
+    |  ins_next3
+    break;
+
+  case BC_USETP:
+    |  // RA = uvnum*8, RC = primitive_type (~)
+    |  loadri LFUNC:CARG2, FRAME_FUNC(BASE)
+    |  lsri TMP, RA, #1
+    |  addi TMP, TMP, #offsetof(GCfuncL, uvptr)
+    |  add TMP, LFUNC:CARG2, TMP
+    |  loadri UPVAL:CARG2, #0(TMP)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP
+    |  loadri CARG2, UPVAL:CARG2->v
+    |  ins_next1
+    |  ins_next2
+    |  storeri #4(CARG2), RC
+    |  ins_next3
+    break;
+
+  case BC_UCLO:
+    |  // RA = level*8, RC = target
+    |  loadri CARG3, L->openupval
+    |  addi RC, RC, #-0x8000
+    |  asli TMP, RC, #2
+    |  add RC, PC, TMP
+    |  storeri L->base, BASE
+    |  cmpeqi p0, CARG3, #0
+    |  tfr PC, RC
+    |  jumpt p0, >1
+    |  tfr CARG1, L
+    |  add CARG2, BASE, RA
+    |  call extern lj_func_closeuv
+    |  loadri BASE, L->base
+    |1:
+    |  ins_next
+    break;
+
+  case BC_FNEW:
+    |  // RA = dst*8, RC = proto_const (~)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP
+    |  storeri L->base, BASE
+    |  asli TMP, RC, #2
+    |  load_idx_ri CARG2, KBASE, TMP
+    |  storeri SAVE_PC, PC
+    |  loadri CARG3, FRAME_FUNC(BASE)
+    |  tfr CARG1, L
+    |  call extern lj_func_newL_gc
+    |  loadri BASE, L->base
+    |  tfrsi CARG2, #LJ_TFUNC
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    break;
+
+  /* -- Table ops --------------------------------------------------------- */
+
+  case BC_TNEW:
+  case BC_TDUP:
+    |  // RA = dst*8, RC = (hbits|asize) | tab_const (~)
+    if (op == BC_TDUP) {
+      |  tfrsi TMP, #-1
+      |  xor RC, RC, TMP
+    }
+    |  loadri CARG3, DISPATCH_GL(gc.total)(DISPATCH)
+    |  loadri CARG4, DISPATCH_GL(gc.threshold)(DISPATCH)
+    |  storeri L->base, BASE
+    |  storeri SAVE_PC, PC
+    |  cmpgtu p0, CARG3, CARG4
+    |  tfr CARG1, L
+    |  jumpt p0, >5
+    |1:
+    if (op == BC_TNEW) {
+      |  asli CARG2, RC, #21
+      |  lsri CARG3, RC, #11
+      |  asri RC, CARG2, #21
+      |  lsri CARG2, CARG2, #21
+      |  cmpeqi p0, RC, #-1
+      |  jumpf p0, >6
+      |  addi CARG2, CARG2, #2
+      |6:
+      |  call extern lj_tab_new
+    } else {
+      |  asli TMP, RC, #2
+      |  load_idx_ri CARG2, KBASE, TMP
+      |  call extern lj_tab_dup
+    }
+    |  loadri BASE, L->base
+    |  tfrsi CARG2, #LJ_TTAB
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG2:CARG1
+    |  ins_next3
+    |5:
+    |  call extern lj_gc_step_fixtop
+    |  tfr CARG1, L
+    |  jump <1
+    break;
+
+  case BC_GGET:
+    |  // RA = dst*8, RC = str_const (~)
+  case BC_GSET:
+    |  // RA = src*8, RC = str_const (~)
+    |  loadri LFUNC:CARG2, FRAME_FUNC(BASE)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP
+    |  loadri TAB:CARG1, LFUNC:CARG2->env
+    |  asli TMP, RC, #2
+    |  load_idx_ri STR:RC, KBASE, TMP
+    if (op == BC_GGET) {
+      |  jump ->BC_TGETS_Z
+    } else {
+      |  jump ->BC_TSETS_Z
+    }
+    break;
+
+  case BC_TGETV:
+    |  decode_RB8 RB, INS
+    |  decode_RC8 RC, INS
+    |  // RA = dst*8, RB = table*8, RC = key*8
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  add TMP, RC, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)
+    |  checktab CARG2, ->vmeta_tgetv
+    |  checkint CARG4, >9
+    |  loadri CARG4, TAB:CARG1->array
+    |  loadri CARG2, TAB:CARG1->asize
+    |  asli TMP, CARG3, #3
+    |  add CARG4, CARG4, TMP
+    |  cmpgtu p0, CARG2, CARG3		// p0 = (asize > index) i.e. in bounds
+    |  jumpf p0, ->vmeta_tgetv		// Branch if index >= asize
+    |  loadrd CARG4:CARG3, #0(CARG4)
+    |  ins_next1
+    |  checktp CARG4, ~LJ_TNIL
+    |  jumpt p0, >5
+    |1:
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG4:CARG3
+    |  ins_next3
+    |
+    |5:  // Check __index metamethod
+    |  loadri TAB:CARG2, TAB:CARG1->metatable
+    |  cmpeqi p0, TAB:CARG2, #0
+    |  jumpt p0, <1
+    |  loadrub CARG2, TAB:CARG2->nomm
+    |  tfrsi TMP, #1<<MM_index
+    |  and CARG2, CARG2, TMP
+    |  cmpeqi p0, CARG2, #0
+    |  jumpf p0, <1
+    |  decode_RB8 RB, INS
+    |  jump ->vmeta_tgetv
+    |
+    |9:  // String key?
+    |  checkstr CARG4, ->vmeta_tgetv
+    |  tfr STR:RC, CARG3
+    |  jump ->BC_TGETS_Z
+    break;
+
+  case BC_TGETS:
+    |  decode_RB8 RB, INS
+    |  andir RC, RC, #255
+    |  // RA = dst*8, RB = table*8, RC = str_const (~)
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP
+    |  asli TMP, RC, #2
+    |  load_idx_ri STR:RC, KBASE, TMP
+    |  checktab CARG2, ->vmeta_tgets1
+    |->BC_TGETS_Z:
+    |  // TAB:CARG1 = GCtab *, STR:RC = GCstr *, RA = dst*8
+    |  loadri CARG3, TAB:CARG1->hmask
+    |  loadri CARG4, STR:RC->hash
+    |  loadri NODE:INS, TAB:CARG1->node
+    |  tfr TAB:RB, TAB:CARG1
+    |  and CARG3, CARG3, CARG4
+    |  asli TMP, CARG3, #1
+    |  add CARG3, CARG3, TMP
+    |  asli TMP, CARG3, #3
+    |  add NODE:INS, NODE:INS, TMP
+    |1:
+    |  loadrd CARG2:CARG1, NODE:INS->key
+    |  loadrd CARG4:CARG3, NODE:INS->val
+    |  loadri NODE:INS, NODE:INS->next
+    |  checkstr CARG2, >4
+    |  cmpeq p0, CARG1, STR:RC
+    |  jumpf p0, >4
+    |  checktp CARG4, ~LJ_TNIL
+    |  jumpt p0, >5
+    |3:
+    |  ins_next1
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG4:CARG3
+    |  ins_next3
+    |
+    |4:  // Follow hash chain
+    |  cmpeqi p0, NODE:INS, #0
+    |  jumpf p0, <1
+    |
+    |5:  // Check __index metamethod
+    |  loadri TAB:CARG1, TAB:RB->metatable
+    |  tfrsi CARG3, #0
+    |  tfrsi CARG4, #LJ_TNIL
+    |  cmpeqi p0, TAB:CARG1, #0
+    |  jumpt p0, <3
+    |  loadrub CARG2, TAB:CARG1->nomm
+    |  tfrsi TMP, #1<<MM_index
+    |  and CARG2, CARG2, TMP
+    |  cmpeqi p0, CARG2, #0
+    |  jumpf p0, <3
+    |  jump ->vmeta_tgets
+    break;
+
+  case BC_TGETB:
+    |  decode_RB8 RB, INS
+    |  andir RC, RC, #255
+    |  // RA = dst*8, RB = table*8, RC = index
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  checktab CARG2, ->vmeta_tgetb
+    |  loadri CARG3, TAB:CARG1->asize
+    |  loadri CARG4, TAB:CARG1->array
+    |  asli CARG2, RC, #3
+    |  cmpgtu p0, CARG3, RC		// p0 = (asize > index) i.e. in bounds
+    |  jumpf p0, ->vmeta_tgetb		// Branch if index >= asize
+    |  add TMP, CARG4, CARG2
+    |  loadrd CARG4:CARG3, #0(TMP)
+    |  ins_next1
+    |  checktp CARG4, ~LJ_TNIL
+    |  jumpt p0, >5
+    |1:
+    |  ins_next2
+    |  add TMP, RA, BASE
+    |  storerd #0(TMP), CARG4:CARG3
+    |  ins_next3
+    |
+    |5:  // Check __index metamethod
+    |  loadri TAB:CARG2, TAB:CARG1->metatable
+    |  cmpeqi p0, TAB:CARG2, #0
+    |  jumpt p0, <1
+    |  loadrub CARG2, TAB:CARG2->nomm
+    |  tfrsi TMP, #1<<MM_index
+    |  and CARG2, CARG2, TMP
+    |  cmpeqi p0, CARG2, #0
+    |  jumpf p0, <1
+    |  jump ->vmeta_tgetb
+    break;
+
+  case BC_TSETV:
+    |  decode_RB8 RB, INS
+    |  decode_RC8 RC, INS
+    |  // RA = src*8, RB = table*8, RC = key*8
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  add TMP, RC, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)
+    |  checktab CARG2, ->vmeta_tsetv
+    |  checkint CARG4, >9
+    |  loadri CARG2, TAB:CARG1->array
+    |  loadri CARG4, TAB:CARG1->asize
+    |  asli TMP, CARG3, #3
+    |  add CARG2, CARG2, TMP
+    |  cmpgtu p0, CARG4, CARG3		// p0 = (asize > index) i.e. in bounds
+    |  jumpf p0, ->vmeta_tsetv		// Branch if index >= asize
+    |  loadri TMP0, #4(CARG2)		// TMP0 = existing slot type word.
+    |  add TMP, RA, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)	// CARG4:CARG3 = source value.
+    |  checktp TMP0, ~LJ_TNIL		// Check if existing slot is nil.
+    |  jumpt p0, >5			// Nil → check metamethod.
+    |1:
+    |  loadrub CARG1, TAB:CARG1->marked
+    |  storerd #0(CARG2), CARG4:CARG3
+    |  tfrsi TMP, #LJ_GC_BLACK
+    |  and CARG1, CARG1, TMP
+    |  cmpeqi p0, CARG1, #0
+    |  jumpf p0, >7
+    |2:
+    |  ins_next
+    |
+    |5:  // Check for __newindex if previous value is nil.
+    |  loadri TAB:TMP0, TAB:CARG1->metatable
+    |  cmpeqi p0, TAB:TMP0, #0
+    |  jumpt p0, <1			// No metatable: done.
+    |  loadrub TMP0, TAB:TMP0->nomm
+    |  tfrsi TMP, #1<<MM_newindex
+    |  and TMP0, TMP0, TMP
+    |  cmpeqi p0, TMP0, #0
+    |  jumpf p0, <1			// 'no __newindex' flag set: done.
+    |  jump ->vmeta_tsetv
+    |
+    |7:  // Possible barrier (unsigned range check for GC type).
+    |  addi CARG3, CARG4, #-(LJ_TNUMX+1)
+    |  cmpgtui p0, CARG3, #(LJ_TISGCV-LJ_TNUMX-2)
+    |  jumpt p0, <2
+    |  // Reload table pointer from stack (CARG1 was clobbered by marked load).
+    |  add TMP, RB, BASE
+    |  loadri TAB:CARG2, #0(TMP)	// CARG2 = table pointer.
+    |  loadrub CARG1, TAB:CARG2->marked	// CARG1 = full marked byte.
+    |  barrierback TAB:CARG2, CARG1, CARG3
+    |  jump <2
+    |
+    |9:  // String key
+    |  checkstr CARG4, ->vmeta_tsetv
+    |  tfr STR:RC, CARG3
+    |  jump ->BC_TSETS_Z
+    break;
+
+  case BC_TSETS:
+    |  decode_RB8 RB, INS
+    |  andir RC, RC, #255
+    |  // RA = src*8, RB = table*8, RC = str_const (~)
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  tfrsi TMP, #-1
+    |  xor RC, RC, TMP
+    |  asli TMP, RC, #2
+    |  load_idx_ri STR:RC, KBASE, TMP
+    |  checktab CARG2, ->vmeta_tsets1
+    |->BC_TSETS_Z:
+    |  // TAB:CARG1 = GCtab *, STR:RC = GCstr *, RA = src*8
+    |  loadri CARG3, TAB:CARG1->hmask
+    |  loadri CARG4, STR:RC->hash
+    |  loadri NODE:INS, TAB:CARG1->node
+    |  tfr TAB:RB, TAB:CARG1
+    |  and CARG3, CARG3, CARG4		// idx = str->sid & tab->hmask
+    |  tfrsi CARG4, #0
+    |  asli TMP, CARG3, #1
+    |  add CARG3, CARG3, TMP		// idx*3
+    |  storerb TAB:RB->nomm, CARG4	// Clear metamethod cache.
+    |  asli TMP, CARG3, #3
+    |  add NODE:INS, NODE:INS, TMP	// node = tab->node + idx*3*8
+    |1:
+    |  loadrd CARG2:CARG1, NODE:INS->key
+    |  loadri CARG4, NODE:INS->val.it	// Load value type.
+    |  loadri NODE:CARG3, NODE:INS->next
+    |  checkstr CARG2, >5
+    |  cmpeq p0, CARG1, STR:RC
+    |  jumpf p0, >5
+    |  // Key found. Check if value is nil.
+    |  loadrub CARG2, TAB:RB->marked
+    |  checktp CARG4, ~LJ_TNIL		// Key found, but nil value?
+    |  jumpt p0, >4
+    |  add TMP, RA, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)	// Load source value.
+    |2:
+    |  tfrsi TMP, #LJ_GC_BLACK
+    |  and TMP, CARG2, TMP
+    |  storerd NODE:INS->val, CARG4:CARG3
+    |  cmpeqi p0, TMP, #0
+    |  jumpf p0, >7
+    |3:
+    |  ins_next
+    |
+    |4:  // Check for __newindex if previous value is nil.
+    |  loadri TAB:CARG1, TAB:RB->metatable
+    |  add TMP, RA, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)	// Load source value.
+    |  cmpeqi p0, TAB:CARG1, #0
+    |  jumpt p0, <2			// No metatable: store directly.
+    |  loadrub CARG1, TAB:CARG1->nomm
+    |  tfrsi TMP, #1<<MM_newindex
+    |  and CARG1, CARG1, TMP
+    |  cmpeqi p0, CARG1, #0
+    |  jumpf p0, <2			// 'no __newindex' flag set: store directly.
+    |  jump ->vmeta_tsets
+    |
+    |5:  // Follow hash chain.
+    |  tfr NODE:INS, NODE:CARG3	// INS = next node.
+    |  cmpeqi p0, NODE:INS, #0	// End of chain?
+    |  jumpf p0, <1			// If non-NULL, continue search.
+    |  // End of hash chain: key not found, add a new one.
+    |
+    |  // But check for __newindex first.
+    |  loadri TAB:CARG1, TAB:RB->metatable
+    |  storeri SAVE_PC, PC
+    |  storeri L->base, BASE
+    |  cmpeqi p0, TAB:CARG1, #0	// No metatable: continue.
+    |  jumpt p0, >6
+    |  loadrub CARG2, TAB:CARG1->nomm
+    |  tfrsi TMP, #1<<MM_newindex
+    |  and CARG2, CARG2, TMP
+    |  cmpeqi p0, CARG2, #0
+    |  jumpt p0, ->vmeta_tsets		// 'no __newindex' flag NOT set: check.
+    |6:
+    |  // No __newindex metamethod: call lj_tab_newkey.
+    |  tfrsi CARG4, #LJ_TSTR
+    |  storeri #64(TMPDp), STR:RC
+    |  storeri #68(TMPDp), CARG4
+    |  addi CARG3, TMPDp, #64		// CARG3 = &tmpTV (key TValue on stack)
+    |  tfr CARG2, TAB:RB		// CARG2 = table
+    |  tfr CARG1, L			// CARG1 = L
+    |  call extern lj_tab_newkey	// (lua_State *L, GCtab *t, TValue *k)
+    |  // Returns TValue *.
+    |  loadri BASE, L->base
+    |  add TMP, RA, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)
+    |  storerd #0(CRET1), CARG4:CARG3
+    |  jump <3				// No 2nd write barrier needed.
+    |
+    |7:  // Possible table write barrier for the value. Skip valiswhite check.
+    |  barrierback TAB:RB, CARG2, CARG3
+    |  jump <3
+    break;
+
+  case BC_TSETB:
+    |  decode_RB8 RB, INS
+    |  andir RC, RC, #255
+    |  // RA = src*8, RB = table*8, RC = index
+    |  add TMP, RB, BASE
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  checktab CARG2, ->vmeta_tsetb
+    |  loadri CARG3, TAB:CARG1->asize
+    |  loadri CARG4, TAB:CARG1->array
+    |  asli CARG2, RC, #3
+    |  cmpgtu p0, CARG3, RC		// p0 = (asize > index) i.e. in bounds
+    |  jumpf p0, ->vmeta_tsetb		// Branch if index >= asize
+    |  add CARG2, CARG4, CARG2
+    |  loadri TMP0, #4(CARG2)		// TMP0 = existing slot type word.
+    |  add TMP, RA, BASE
+    |  loadrd CARG4:CARG3, #0(TMP)	// CARG4:CARG3 = source value.
+    |  checktp TMP0, ~LJ_TNIL		// Check if existing slot is nil.
+    |  jumpt p0, >5			// Nil → check metamethod.
+    |1:
+    |  loadrub CARG1, TAB:CARG1->marked
+    |  storerd #0(CARG2), CARG4:CARG3
+    |  tfrsi TMP, #LJ_GC_BLACK
+    |  and CARG1, CARG1, TMP
+    |  cmpeqi p0, CARG1, #0
+    |  jumpf p0, >7
+    |2:
+    |  ins_next
+    |
+    |5:  // Check for __newindex if previous value is nil.
+    |  loadri TAB:TMP0, TAB:CARG1->metatable
+    |  cmpeqi p0, TAB:TMP0, #0
+    |  jumpt p0, <1			// No metatable: done.
+    |  loadrub TMP0, TAB:TMP0->nomm
+    |  tfrsi TMP, #1<<MM_newindex
+    |  and TMP0, TMP0, TMP
+    |  cmpeqi p0, TMP0, #0
+    |  jumpf p0, <1			// 'no __newindex' flag set: done.
+    |  jump ->vmeta_tsetb
+    |
+    |7:  // Possible barrier (unsigned range check for GC type).
+    |  addi CARG3, CARG4, #-(LJ_TNUMX+1)
+    |  cmpgtui p0, CARG3, #(LJ_TISGCV-LJ_TNUMX-2)
+    |  jumpt p0, <2
+    |  // Reload table pointer from stack (CARG1 was clobbered by marked load).
+    |  add TMP, RB, BASE
+    |  loadri TAB:CARG2, #0(TMP)	// CARG2 = table pointer.
+    |  loadrub CARG1, TAB:CARG2->marked	// CARG1 = full marked byte.
+    |  barrierback TAB:CARG2, CARG1, CARG3
+    |  jump <2
+    break;
+
+  case BC_TSETM:
+    |  // RA = base*8, RC = num_const
+    |  add RA, RA, BASE
+    |1:
+    |  loadri RB, SAVE_MULTRES
+    |  loadri TAB:CARG2, #-8(RA)		// Table is at base-1.
+    |  asli TMP, RC, #3
+    |  add TMP, TMP, KBASE
+    |  loadri CARG1, #0(TMP)			// CARG1 = start index (integer).
+    |  addi RB, RB, #-8			// RB = nresults*8
+    |  loadri CARG4, TAB:CARG2->asize
+    |  cmpeqi p0, RB, #0
+    |  jumpt p0, >4				// Nothing to copy?
+    |  lsri CARG3, RB, #3
+    |  add CARG3, CARG1, CARG3			// CARG3 = start + nresults
+    |  cmpgtu p0, CARG4, CARG3		// p0 = (asize > start+nresults)
+    |  loadri CARG4, TAB:CARG2->array
+    |  add RB, RA, RB				// RB = end of source
+    |  jumpf p0, >5			// Branch if start+nresults >= asize (need resize)
+    |  asli TMP, CARG1, #3
+    |  add INS, CARG4, TMP			// INS = array + start*8 (dest ptr)
+    |  loadrub CARG1, TAB:CARG2->marked
+    |3:  // Copy result slots to table.
+    |  loadrd CARG4:CARG3, #0(RA)
+    |  addi RA, RA, #8
+    |  storerd #0(INS), CARG4:CARG3
+    |  addi INS, INS, #8
+    |  cmpgtu p0, RB, RA
+    |  jumpt p0, <3
+    |  tfrsi TMP, #LJ_GC_BLACK
+    |  and TMP, CARG1, TMP
+    |  cmpeqi p0, TMP, #0
+    |  jumpf p0, >7
+    |4:
+    |  ins_next
+    |
+    |5:  // Resize needed.
+    |  storeri L->base, BASE
+    |  tfr CARG1, L
+    |  storeri SAVE_PC, PC
+    |  call extern lj_tab_reasize		// (lua_State *L, GCtab *t, int nasize)
+    |  loadri BASE, L->base
+    |  jump <1
+    |
+    |7:  // Barrier.
+    |  barrierback TAB:CARG2, CARG1, CARG3
+    |  jump <4
+    break;
+
+  /* -- Calls and vararg handling ----------------------------------------- */
+
+  case BC_CALLM:
+    |  // RA = base*8, (RB = nresults+1,) RC = extra_nargs
+    |  loadri CARG1, SAVE_MULTRES
+    |  decode_RC8 NARGS8:RC, INS
+    |  add NARGS8:RC, NARGS8:RC, CARG1
+    |  jump ->BC_CALL_Z
+    break;
+
+  case BC_CALL:
+    |  decode_RC8 NARGS8:RC, INS
+    |  // RA = base*8, (RB = nresults+1,) RC = (nargs+1)*8
+    |->BC_CALL_Z:
+    |  tfr RB, BASE
+    |  add BASE, BASE, RA
+    |  loadrd CARG4:CARG3, #0(BASE)
+    |  addi NARGS8:RC, NARGS8:RC, #-8
+    |  addi BASE, BASE, #8
+    |  checkfunc CARG4, ->vmeta_call
+    |  ins_call
+    break;
+
+  case BC_CALLMT:
+    |  // RA = base*8, (RB = 0,) RC = extra_nargs
+    |  loadri CARG1, SAVE_MULTRES
+    |  asli TMP, RC, #3
+    |  add NARGS8:RC, CARG1, TMP
+    |  jump ->BC_CALLT1_Z
+    break;
+
+  case BC_CALLT:
+    |  asli NARGS8:RC, RC, #3
+    |  // RA = base*8, (RB = 0,) RC = (nargs+1)*8
+    |->BC_CALLT1_Z:
+    |  add RA, RA, BASE
+    |  loadrd CARG4:CARG3, #0(RA)
+    |  addi NARGS8:RC, NARGS8:RC, #-8
+    |  addi RA, RA, #8
+    |  checkfunc CARG4, ->vmeta_callt
+    |  loadri PC, FRAME_PC(BASE)
+    |->BC_CALLT2_Z:
+    |  tfrsi RB, #0
+    |  loadrub CARG4, LFUNC:CARG3->ffid
+    |  andir TMP, PC, #FRAME_TYPE
+    |  cmpeqi p0, TMP, #0
+    |  jumpf p0, >7
+    |1:
+    |  storeri FRAME_FUNC(BASE), LFUNC:CARG3
+    |  cmpeqi p0, NARGS8:RC, #0
+    |  jumpt p0, >3
+    |2:
+    |  load_idx_rd CARG2:CARG1, RA, RB
+    |  addi INS, RB, #8
+    |  cmpgtu p0, INS, NARGS8:RC
+    |  store_idx_rd BASE, RB, CARG2:CARG1
+    |  tfr RB, INS
+    |  jumpf p0, <2
+    |3:
+    |  cmpgtui p0, CARG4, #1
+    |  jumpt p0, >5
+    |4:
+    |  ins_callt
+    |
+    |5:  // Tailcall to fast function
+    |  loadri INS, #-4(PC)
+    |  decode_RA8 RA, INS
+    |  sub CARG1, BASE, RA
+    |  loadri LFUNC:CARG1, #-16(CARG1)
+    |  loadri CARG1, LFUNC:CARG1->pc
+    |  loadri KBASE, PC2PROTO(k)(CARG1)
+    |  jump <4
+    |
+    |7:  // Tailcall from vararg
+    |  tfrsi TMP, #FRAME_VARG
+    |  xor PC, PC, TMP
+    |  andir TMP, PC, #FRAME_TYPEP
+    |  cmpeqi p0, TMP, #0
+    |  jumpt p0, >8
+    |  tfrsi CARG4, #0
+    |8:
+    |  jumpf p0, <1
+    |  sub BASE, BASE, PC
+    |  loadri PC, FRAME_PC(BASE)
+    |  andir TMP, PC, #FRAME_TYPE
+    |  cmpeqi p0, TMP, #0
+    |  jumpt p0, <1
+    |  tfrsi CARG4, #0
+    |  jump <1
+    break;
+
+  case BC_ITERC:
+    |  // RA = base*8, (RB = nresults+1, RC = nargs+1 (2+1))
+    |  add RA, BASE, RA
+    |  tfr RB, BASE
+    |  loadrd CARG4:CARG3, #-16(RA)
+    |  loadrd CARG2:CARG1, #-8(RA)
+    |  addi BASE, RA, #8
+    |  storerd #8(RA), CARG4:CARG3
+    |  storerd #16(RA), CARG2:CARG1
+    |  loadrd CARG4:CARG3, #-24(RA)
+    |  tfrsi NARGS8:RC, #16
+    |  storerd #0(RA), CARG4:CARG3
+    |  checkfunc CARG4, ->vmeta_call
+    |  ins_call
+    break;
+
+  case BC_ITERN:
+    |.if JIT
+    |  // NYI: add hotloop, record BC_ITERN.
+    |.endif
+    |->vm_IITERN:
+    |  // RA = base*8, (RB = nresults+1, RC = nargs+1 (2+1))
+    |  add RA, BASE, RA
+    |  loadri TAB:RB, #-16(RA)
+    |  loadri CARG1, #-8(RA)
+    |  loadri INS, TAB:RB->asize
+    |  loadri CARG2, TAB:RB->array
+    |  addi PC, PC, #4
+    |1:  // Traverse array part
+    |  sub RC, CARG1, INS
+    |  cmpgti p0, RC, #-1
+    |  jumpt p0, >5
+    |  asli TMP, CARG1, #3
+    |  add CARG3, CARG2, TMP
+    |  loadrd CARG4:CARG3, #0(CARG3)
+    |  checktp CARG4, ~LJ_TNIL
+    |  jumpf p0, >2
+    |  addi CARG1, CARG1, #1
+    |  jump <1
+    |2:
+    |  loadruh RC, #-2(PC)
+    |  tfrsi CARG2, #LJ_TISNUM
+    |  storerd #8(RA), CARG4:CARG3
+    |  addi RC, RC, #-0x8000
+    |  asli TMP, RC, #2
+    |  add RC, PC, TMP
+    |  addi RB, CARG1, #1
+    |  storerd #0(RA), CARG2:CARG1
+    |  tfr PC, RC
+    |  storeri #-8(RA), RB
+    |3:
+    |  ins_next
+    |
+    |5:  // Traverse hash part
+    |  loadri CARG4, TAB:RB->hmask
+    |  loadri NODE:RB, TAB:RB->node
+    |6:
+    |  asli TMP, RC, #1
+    |  add CARG1, RC, TMP
+    |  cmpgtu p0, RC, CARG4
+    |  jumpt p0, <3
+    |  asli TMP, CARG1, #3
+    |  add NODE:CARG3, NODE:RB, TMP
+    |  loadrd CARG2:CARG1, NODE:CARG3->val
+    |  checktp CARG2, ~LJ_TNIL
+    |  addi RC, RC, #1
+    |  jumpt p0, <6
+    |  loadruh RB, #-2(PC)
+    |  add RC, RC, INS
+    |  loadrd CARG4:CARG3, NODE:CARG3->key
+    |  storeri #-8(RA), RC
+    |  storerd #8(RA), CARG2:CARG1
+    |  addi RB, RB, #-0x8000
+    |  asli TMP, RB, #2
+    |  add RC, PC, TMP
+    |  tfr PC, RC
+    |  storerd #0(RA), CARG4:CARG3
+    |  jump <3
+    break;
+
+  case BC_ISNEXT:
+    |  // RA = base*8, RC = target
+    |  add RA, BASE, RA
+    |  addi RC, RC, #-0x8000
+    |  asli TMP, RC, #2
+    |  add RC, PC, TMP
+    |  loadrd CARG2:CARG1, #-24(RA)
+    |  loadri CARG3, #-12(RA)
+    |  loadri CARG4, #-4(RA)
+    |  checkfunc CARG2, >5
+    |  loadrub CARG1, CFUNC:CARG1->ffid
+    |  checktab CARG3, >5
+    |  checktp CARG4, ~LJ_TNIL
+    |  jumpf p0, >5
+    |  tfrsi TMP, #FF_next_N
+    |  cmpeq p0, CARG1, TMP
+    |  jumpf p0, >5
+    |  tfr PC, RC
+    |  ins_next1
+    |  ins_next2
+    |  tfrsi CARG1, #0
+    |  tfrsi32 CARG2, #0xfffe7fff
+    |  storerd #-8(RA), CARG2:CARG1
+    |1:
+    |  ins_next3
+    |5:  // Despecialize
+    |  tfrsi CARG1, #BC_JMP
+    |  tfrsi OP, #BC_ITERC
+    |  storerb #-4(PC), CARG1
+    |  tfr PC, RC
+    |.if JIT
+    |  loadrub CARG1, #0(PC)
+    |  tfrsi TMP, #BC_ITERN
+    |  cmpeq p0, CARG1, TMP
+    |  jumpf p0, >6
+    |.endif
+    |  storerb #0(PC), OP
+    |  ins_next2
+    |  jump <1
+    |.if JIT
+    |6:  // Unpatch JLOOP.
+    |  loadri CARG1, DISPATCH_J(trace)(DISPATCH)
+    |  loadruh CARG2, #2(PC)
+    |  asli TMP, CARG2, #2
+    |  add TMP, CARG1, TMP
+    |  loadri TRACE:CARG1, #0(TMP)
+    |  // Subsumes ins_next1 and ins_next2.
+    |  loadri INS, TRACE:CARG1->startins
+    |  tfrsi TMP, #0xff
+    |  and TMP, INS, TMP		// TMP = old opcode byte.
+    |  sub INS, INS, TMP		// Clear old opcode from instruction.
+    |  or INS, INS, OP		// Set new opcode (BC_ITERC).
+    |  storeri #0(PC), INS
+    |  addi PC, PC, #4
+    |  jump <1
+    |.endif
+    break;
+
+  case BC_VARG:
+    |  decode_RB8 RB, INS
+    |  decode_RC8 RC, INS
+    |  // RA = base*8, RB = (nresults+1)*8, RC = numparams*8
+    |  loadri CARG1, FRAME_PC(BASE)
+    |  add RC, BASE, RC
+    |  add RA, BASE, RA
+    |  addi RC, RC, #FRAME_VARG
+    |  add CARG4, RA, RB
+    |  addi CARG3, BASE, #-8
+    |  sub RC, RC, CARG1
+    |  cmpeqi p0, RB, #0
+    |  sub CARG1, CARG3, RC
+    |  jumpt p0, >5
+    |  addi CARG4, CARG4, #-16
+    |1:  // Copy vararg slots to destination slots.
+    |  cmpgtu p0, CARG3, RC		// CARG3 > RC? (still have varargs)
+    |  jumpf p0, >2			// No more varargs -> fill nil.
+    |  loadrd CARG2:CARG1, #0(RC)
+    |  addi RC, RC, #8
+    |  jump >3
+    |2:
+    |  tfrsi CARG2, #LJ_TNIL
+    |3:
+    |  cmpgtu p0, RA, CARG4
+    |  storerd #0(RA), CARG2:CARG1
+    |  addi RA, RA, #8
+    |  jumpf p0, <1
+    |4:
+    |  ins_next
+    |
+    |5:  // Copy all varargs
+    |  loadri CARG4, L->maxstack
+    |  cmpgti p0, CARG1, #0
+    |  jumpf p0, >7
+    |  addi RB, CARG1, #8
+    |  jump >8
+    |7:
+    |  tfrsi RB, #8
+    |8:
+    |  add CARG2, RA, CARG1
+    |  storeri SAVE_MULTRES, RB
+    |  cmpgti p0, CARG1, #0
+    |  jumpf p0, <4
+    |  cmpgtu p0, CARG2, CARG4
+    |  jumpt p0, >9
+    |6:
+    |  loadrd CARG2:CARG1, #0(RC)
+    |  addi RC, RC, #8
+    |  storerd #0(RA), CARG2:CARG1
+    |  addi RA, RA, #8
+    |  cmpgtu p0, CARG3, RC		// CARG3 > RC? (still have varargs)
+    |  jumpt p0, <6
+    |  jump <4
+    |
+    |9:  // Grow stack
+    |  lsri CARG2, CARG1, #3
+    |  storeri L->top, RA
+    |  tfr CARG1, L
+    |  storeri L->base, BASE
+    |  sub RC, RC, BASE
+    |  storeri SAVE_PC, PC
+    |  sub RA, RA, BASE
+    |  call extern lj_state_growstack
+    |  loadri BASE, L->base
+    |  add RA, BASE, RA
+    |  add RC, BASE, RC
+    |  addi CARG3, BASE, #-8
+    |  jump <6
+    break;
+
+  /* -- Returns ----------------------------------------------------------- */
+
+  case BC_RETM:
+    |  // RA = results*8, RC = extra_results
+    |  loadri CARG1, SAVE_MULTRES
+    |  loadri PC, FRAME_PC(BASE)
+    |  add RA, BASE, RA
+    |  asli TMP, RC, #3
+    |  add RC, CARG1, TMP
+    |  jump ->BC_RETM_Z
+    break;
+
+  case BC_RET:
+    |  // RA = results*8, RC = nresults+1
+    |  loadri PC, FRAME_PC(BASE)
+    |  asli RC, RC, #3
+    |  add RA, BASE, RA
+    |->BC_RETM_Z:
+    |  storeri SAVE_MULTRES, RC
+    |->BC_RETM_Z1:
+    |1:
+    |  andir CARG1, PC, #FRAME_TYPE
+    |  tfrsi TMP, #FRAME_VARG
+    |  xor CARG2, PC, TMP	// CARG2 = PC ^ FRAME_VARG (for VARG check)
+    |  cmpeqi p0, CARG1, #0
+    |  jumpf p0, ->BC_RETV2_Z
+    |
+    |->BC_RET_Z:
+    |  // BASE = base, RA = resultptr, RC = (nresults+1)*8, PC = return
+    |  loadri INS, #-4(PC)
+    |  addi CARG4, RC, #-8
+    |  addi CARG3, BASE, #-8
+    |  cmpeqi p0, CARG4, #0
+    |  jumpt p0, >3
+    |2:  // Copy results down.
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  addi RA, RA, #8
+    |  addi CARG4, CARG4, #-8
+    |  storerd #0(CARG3), CARG2:CARG1
+    |  addi CARG3, CARG3, #8
+    |  cmpeqi p0, CARG4, #0
+    |  jumpf p0, <2
+    |3:
+    |  decode_RA8 RA, INS
+    |  addi CARG4, BASE, #-8
+    |  sub CARG4, CARG4, RA	// CARG4 = (BASE-8) - A*8 = caller's base
+    |  decode_RB8 RB, INS
+    |  loadri LFUNC:CARG1, FRAME_FUNC(CARG4)
+    |5:
+    |  cmpgtu p0, RB, RC	// More results expected?
+    |  jumpt p0, >6
+    |  loadri CARG1, LFUNC:CARG1->pc
+    |  tfr BASE, CARG4
+    |  loadri KBASE, PC2PROTO(k)(CARG1)
+    |  ins_NEXT
+    |6:  // Fill up results with nil.
+    |  tfrsi TMP, #LJ_TNIL
+    |  storeri #4(CARG3), TMP
+    |  addi CARG3, CARG3, #8
+    |  addi RC, RC, #8
+    |  jump <5
+    |
+    |->BC_RETV2_Z:
+    |  andir TMP, CARG2, #FRAME_TYPEP
+    |  cmpeqi p0, TMP, #0
+    |  jumpf p0, ->vm_return	// Not a vararg frame, handle in vm_return.
+    |  // Return from vararg function: relocate BASE down.
+    |  sub BASE, BASE, CARG2
+    |  loadri PC, FRAME_PC(BASE)
+    |  jump <1
+    break;
+
+  case BC_RET0:
+    |  // RA = results*8, RC = nresults+1
+    |  loadri PC, FRAME_PC(BASE)
+    |  addi RA, BASE, #-8
+    |  tfrsi RC, #8
+    |  jump ->BC_RETM_Z		// Must store SAVE_MULTRES for CALLM.
+    break;
+
+  case BC_RET1:
+    |  // RA = results*8, RC = nresults+1
+    |  loadri PC, FRAME_PC(BASE)
+    |  add TMP, BASE, RA
+    |  loadrd CARG2:CARG1, #0(TMP)
+    |  addi RA, BASE, #-8
+    |  tfrsi RC, #16
+    |  storerd #0(RA), CARG2:CARG1
+    |  jump ->BC_RETM_Z		// Must store SAVE_MULTRES for CALLM.
+    break;
+
+  /* -- Loops and branches ------------------------------------------------ */
+
+  case BC_FORI:
+  case BC_JFORI:
+    |  // RA = base*8, RC = target (unsigned branch offset)
+    |  add RA, BASE, RA
+    |  // Convert unsigned RC to signed branch offset: (RC - 0x8000) * 4
+    |  addi RC, RC, #-0x8000
+    |  asli RC, RC, #2
+    |  add RC, PC, RC				// RC = signed branch target.
+    |  loadrd CARG2:CARG1, #FORL_IDX*8(RA)	// idx
+    |  loadrd CARG4:CARG3, #FORL_STOP*8(RA)	// stop
+    |  checkint CARG2, >5
+    |  checkint CARG4, >5
+    |  addi TMP, RA, #FORL_STEP*8
+    |  loadri TMP0, #0(TMP)			// step (lo)
+    |  loadri TMP1, #4(TMP)			// step (hi = type tag)
+    |  checkint TMP1, >5
+    |  // All three are integers. Check loop condition.
+    |  cmpgti p0, TMP0, #0
+    |  jumpf p0, >4
+    |  cmpgt p0, CARG1, CARG3			// Positive step: idx > stop?
+    |  jump >1
+    |4:  // Negative step
+    |  cmpgt p0, CARG3, CARG1			// Negative step: stop > idx?
+    |1:
+    |  // p0 = true means loop should NOT execute (condition already violated).
+    |  storerd #FORL_EXT*8(RA), CARG2:CARG1
+    if (op == BC_FORI) {
+      |  jumpt p0, >6				// Loop ended: jump forward.
+      |  ins_next1				// Loop continues: execute body.
+      |  ins_next2
+      |  ins_next3
+      |6:
+      |  tfr PC, RC				// Apply forward branch.
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    } else { /* BC_JFORI */
+      |  tfr PC, RC
+      |  jumpt p0, >6
+      |  loadri RC, #-4(PC)		// Load JFORL bytecode at branch target-4.
+      |  decode_RD RC, RC		// Extract trace number from JFORL's RD field.
+      |  jump =>BC_JLOOP
+      |6:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    }
+    |
+    |5:  // FP loop (softfp).
+    |  // Verify all three for-loop variables are doubles (hi < LJ_TISNUM unsigned).
+    |  // If any is integer or tagged → vmeta_for will convert and retry.
+    |  tfrsi TMP, #LJ_TISNUM
+    |  loadri TMP0, #FORL_IDX*8+4(RA)
+    |  cmpgtu p0, TMP, TMP0		// idx is double?
+    |  jumpf p0, ->vmeta_for
+    |  loadri TMP0, #FORL_STOP*8+4(RA)
+    |  cmpgtu p0, TMP, TMP0		// stop is double?
+    |  jumpf p0, ->vmeta_for
+    |  loadri TMP0, #FORL_STEP*8+4(RA)
+    |  cmpgtu p0, TMP, TMP0		// step is double?
+    |  jumpf p0, ->vmeta_for
+    |  // All three are doubles. Store idx to FOR_EXT.
+    |  loadrd CARG2:CARG1, #FORL_IDX*8(RA)
+    |  storerd #FORL_EXT*8(RA), CARG2:CARG1
+    |  // Check step sign (bit 31 of hi word). TMP0 = step hi.
+    |  cmpgti p0, TMP0, #-1		// p0 = positive step (hi >= 0)
+    |  jumpf p0, >8
+    |  // Positive step: is idx > stop? gtdf2(idx, stop)
+    |  loadrd CARG4:CARG3, #FORL_STOP*8(RA)
+    |  call extern __gtdf2
+    |  cmpgti p0, CRET1, #0		// p0 = idx > stop → loop done
+    |  jump >9
+    |8:  // Negative step: is stop > idx? gtdf2(stop, idx)
+    |  loadrd CARG4:CARG3, #FORL_IDX*8(RA)
+    |  loadrd CARG2:CARG1, #FORL_STOP*8(RA)
+    |  call extern __gtdf2
+    |  cmpgti p0, CRET1, #0		// p0 = stop > idx → loop done
+    |9:
+    if (op == BC_FORI) {
+      |  jumpt p0, >7			// Loop done → forward branch.
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+      |7:
+      |  tfr PC, RC
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    } else { /* BC_JFORI */
+      |  tfr PC, RC
+      |  jumpt p0, >7
+      |  loadri RC, #-4(PC)
+      |  decode_RD RC, RC
+      |  jump =>BC_JLOOP
+      |7:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    }
+    break;
+
+  case BC_FORL:
+    |.if JIT
+    |  hotloop
+    |.endif
+    |  // Fall through to BC_IFORL.
+  case BC_IFORL:
+  case BC_JFORL:
+    |  // RA = base*8, RC = target (unsigned branch offset)
+    vk = 1;
+    |  add RA, BASE, RA
+    if (op != BC_JFORL) {
+      |  addi RC, RC, #-0x8000			// Convert to signed offset.
+      |  asli RC, RC, #2
+      |  add RC, PC, RC				// RC = signed branch target.
+    }
+    |  loadrd CARG2:CARG1, #FORL_IDX*8(RA)	// idx
+    |  loadrd CARG4:CARG3, #FORL_STEP*8(RA)	// step
+    |  checkint CARG2, >5
+    |  checkint CARG4, >5
+    |  tfr TMP, CARG1				// Save old idx for overflow detection.
+    |  add CARG1, CARG1, CARG3			// idx += step
+    |  // Detect signed overflow: (old ^ new) & (step ^ new), bit 31 = overflow.
+    |  xor TMP0, TMP, CARG1			// old ^ new
+    |  xor TMP, CARG3, CARG1			// step ^ new
+    |  and TMP, TMP0, TMP			// overflow in bit 31
+    |  cmpgti p1, TMP, #-1			// p1 = no overflow (bit 31 clear)
+    |  loadri CARG4, #FORL_STOP*8(RA)		// Reload stop (lo word)
+    |  storerd #FORL_IDX*8(RA), CARG2:CARG1	// Store updated idx.
+    |  cmpgti p0, CARG3, #0
+    |  jumpf p0, >4
+    |  cmpgt p0, CARG1, CARG4			// Positive step: idx > stop?
+    |  jump >1
+    |4:  // Negative step
+    |  cmpgt p0, CARG4, CARG1			// Negative step: stop > idx?
+    |1:
+    |  // p0 = true means loop ended, p1 = true means no overflow.
+    |  storerd #FORL_EXT*8(RA), CARG2:CARG1
+    if (op == BC_IFORL) {
+      |  jumpt p0, >6				// Loop ended: don't branch back.
+      |  jumpf p1, >6				// Overflow: don't branch back.
+      |  tfr PC, RC				// Branch backward.
+      |6:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    } else if (op == BC_FORL) {
+      |  jumpt p0, >6
+      |  jumpf p1, >6				// Overflow: don't branch back.
+      |  tfr PC, RC
+      |6:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    } else { /* BC_JFORL */
+      |  jumpt p0, >6				// Loop ended: skip JIT.
+      |  jumpt p1, =>BC_JLOOP			// No overflow: enter JIT loop.
+      |6:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    }
+    |
+    |5:  // FP loop (softfp).
+    |  // Verify idx and step are doubles. Stop assumed double (ensured by FORI).
+    |  tfrsi TMP, #LJ_TISNUM
+    |  loadri TMP0, #FORL_IDX*8+4(RA)
+    |  cmpgtu p0, TMP, TMP0		// idx is double?
+    |  jumpf p0, ->vmeta_for
+    |  loadri TMP0, #FORL_STEP*8+4(RA)
+    |  cmpgtu p0, TMP, TMP0		// step is double?
+    |  jumpf p0, ->vmeta_for
+    |  // idx += step (double addition).
+    |  loadrd CARG2:CARG1, #FORL_IDX*8(RA)
+    |  loadrd CARG4:CARG3, #FORL_STEP*8(RA)
+    |  call extern __hexagon_adddf3
+    |  // Result in CARG2:CARG1 = new idx.
+    |  storerd #FORL_IDX*8(RA), CARG2:CARG1
+    |  storerd #FORL_EXT*8(RA), CARG2:CARG1
+    |  // Check step sign (reload from memory, CARG3:4 clobbered by call).
+    |  loadri TMP0, #FORL_STEP*8+4(RA)
+    |  cmpgti p0, TMP0, #-1		// p0 = positive step
+    |  jumpf p0, >8
+    |  // Positive step: is new idx > stop? CARG1:2 still has new idx.
+    |  loadrd CARG4:CARG3, #FORL_STOP*8(RA)
+    |  call extern __gtdf2
+    |  cmpgti p0, CRET1, #0		// p0 = idx > stop → loop done
+    |  jump >9
+    |8:  // Negative step: is stop > new idx?
+    |  loadrd CARG4:CARG3, #FORL_IDX*8(RA)
+    |  loadrd CARG2:CARG1, #FORL_STOP*8(RA)
+    |  call extern __gtdf2
+    |  cmpgti p0, CRET1, #0		// p0 = stop > idx → loop done
+    |9:
+    if (op == BC_IFORL) {
+      |  jumpt p0, >7			// Loop done → don't branch back.
+      |  tfr PC, RC
+      |7:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    } else if (op == BC_FORL) {
+      |  jumpt p0, >7
+      |  tfr PC, RC
+      |7:
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    } else { /* BC_JFORL */
+      |  jumpf p0, =>BC_JLOOP
+      |  ins_next1
+      |  ins_next2
+      |  ins_next3
+    }
+    break;
+
+  case BC_ITERL:
+    |.if JIT
+    |  hotloop
+    |.endif
+    break;
+
+  case BC_JITERL:
+#if !LJ_HASJIT
+    break;
+#endif
+  case BC_IITERL:
+    |  // RA = base*8, RC = target
+    |  add RA, RA, BASE
+    |  loadrd CARG2:CARG1, #0(RA)
+    if (op == BC_JITERL) {
+      |  checktp CARG2, ~LJ_TNIL	// Stop if iterator returned nil.
+      |  jumpt p0, >1			// p0=TRUE => nil, stop iteration.
+      |  storerd #-8(RA), CARG2:CARG1
+      |  jump =>BC_JLOOP
+      |1:
+    } else {
+      |  addi RC, RC, #-0x8000
+      |  asli TMP, RC, #2
+      |  add RC, PC, TMP
+      |  checktp CARG2, ~LJ_TNIL	// Stop if iterator returned nil.
+      |  jumpt p0, >1			// p0=TRUE => nil, stop iteration.
+      |  tfr PC, RC			// Otherwise branch back (loop).
+      |  storerd #-8(RA), CARG2:CARG1	// Save control var.
+      |1:
+    }
+    |  ins_next
+    break;
+
+  case BC_LOOP:
+    |  // RA = base*8, RC = target
+    |.if JIT
+    |  hotloop
+    |.endif
+    break;
+
+  case BC_ILOOP:
+    |  // RA = base*8, RC = target
+    |  ins_next
+    break;
+
+  case BC_JLOOP:
+    |.if JIT
+    |  // RA = base, RC = traceno
+    |  loadri CARG1, DISPATCH_J(trace)(DISPATCH)
+    |  tfrsi CARG2, #0
+    |  asli TMP, RC, #2
+    |  add TMP, CARG1, TMP
+    |  loadri TRACE:RC, #0(TMP)
+    |  st_vmstate CARG2
+    |  loadri RA, TRACE:RC->mcode
+    |  storeri DISPATCH_GL(jit_base)(DISPATCH), BASE
+    |  storeri DISPATCH_GL(jit_L)(DISPATCH), LREG
+    |  addi JGL, DISPATCH, #GG_DISP2G+32768	// Set up JGL for trace.
+    |  jumpr RA
+    |.endif
+    break;
+
+  case BC_JMP:
+    |  // RA = base*8, RC = target
+    |  addi RC, RC, #-0x8000
+    |  asli TMP, RC, #2
+    |  add RC, PC, TMP
+    |  tfr PC, RC
+    |  ins_next
+    break;
+
+  /* -- Function headers -------------------------------------------------- */
+
+  case BC_FUNCF:
+    |.if JIT
+    |  hotcall
+    |.endif
+  case BC_FUNCV:
+    break;
+
+  case BC_JFUNCF:
+#if !LJ_HASJIT
+    break;
+#endif
+  case BC_IFUNCF:
+    |  // BASE = new base, RA = BASE+framesize*8, CARG3 = LFUNC, RC = nargs*8
+    |  loadri CARG1, L->maxstack
+    |  addi TMP, PC, #-4
+    |  loadrub CARG2, PC2PROTO(numparams)(TMP)
+    |  addi TMP, PC, #-4
+    |  loadri KBASE, PC2PROTO(k)(TMP)
+    |  cmpgtu p0, RA, CARG1
+    |  jumpt p0, ->vm_growstack_l
+    if (op != BC_JFUNCF) {
+      |  ins_next1
+      |  ins_next2
+    }
+    |2:
+    |  asli TMP, CARG2, #3
+    |  cmpgtu p0, TMP, NARGS8:RC
+    |  tfrsi CARG4, #LJ_TNIL
+    |  jumpt p0, >3
+    if (op == BC_JFUNCF) {
+      |  decode_RD RC, INS
+      |  jump =>BC_JLOOP
+    } else {
+      |  ins_next3
+    }
+    |
+    |3:  // Clear missing params
+    |  tfrsi CARG3, #0
+    |  add TMP, BASE, NARGS8:RC
+    |  storerd #0(TMP), CARG4:CARG3
+    |  addi NARGS8:RC, NARGS8:RC, #8
+    |  jump <2
+    break;
+
+  case BC_JFUNCV:
+#if !LJ_HASJIT
+    break;
+#endif
+    |  NYI
+    break;
+
+  case BC_IFUNCV:
+    |  // BASE = new base, RA = BASE+framesize*8, CARG3 = LFUNC, RC = nargs*8
+    |  loadri CARG1, L->maxstack
+    |  add CARG4, BASE, RC
+    |  add RA, RA, RC
+    |  storeri #0(CARG4), LFUNC:CARG3
+    |  addi CARG2, RC, #8+FRAME_VARG
+    |  addi TMP, PC, #-4
+    |  loadri KBASE, PC2PROTO(k)(TMP)
+    |  cmpgtu p0, RA, CARG1
+    |  storeri #4(CARG4), CARG2
+    |  jumpt p0, ->vm_growstack_l
+    |  addi TMP, PC, #-4
+    |  loadrub RB, PC2PROTO(numparams)(TMP)
+    |  tfr RA, BASE
+    |  tfr RC, CARG4
+    |  cmpeqi p0, RB, #0
+    |  addi BASE, CARG4, #8
+    |  jumpt p0, >3
+    |  tfrsi CARG3, #LJ_TNIL
+    |1:
+    |  cmpgtu p0, RC, RA		// RC > RA? (still have args to copy)
+    |  jumpf p0, >4			// No more args -> fill with nil.
+    |  loadrd CARG2:CARG1, #0(RA)
+    |  storeri #4(RA), CARG3		// Clear old fixarg slot (help the GC).
+    |  addi RA, RA, #8
+    |  jump >2
+    |4:
+    |  tfr CARG2, CARG3		// Fill missing param with nil type.
+    |2:
+    |  addi RB, RB, #-1
+    |  storerd #8(CARG4), CARG2:CARG1
+    |  addi CARG4, CARG4, #8
+    |  cmpgti p0, RB, #0
+    |  jumpt p0, <1
+    |3:
+    |  ins_next
+    break;
+
+  case BC_FUNCC:
+  case BC_FUNCCW:
+    |  // BASE = new base, RA = BASE+framesize*8, CARG3 = CFUNC, RC = nargs*8
+    if (op == BC_FUNCC) {
+      |  loadri CARG4, CFUNC:CARG3->f
+    } else {
+      |  loadri CARG4, DISPATCH_GL(wrapf)(DISPATCH)
+    }
+    |  add CARG2, RA, NARGS8:RC
+    |  loadri TMP, L->maxstack
+    |  add RC, BASE, NARGS8:RC
+    |  storeri L->base, BASE
+    |  cmpgtu p0, CARG2, TMP
+    |  storeri L->top, RC
+    |  tfr CARG1, L
+    |  jumpt p0, ->vm_growstack_c
+    if (op == BC_FUNCCW) {
+      |  loadri CARG2, CFUNC:CARG3->f
+    }
+    |  mv_vmstate CARG3, C
+    |  st_vmstate CARG3
+    |  callr CARG4			// (lua_State *L [, lua_CFunction f])
+    |  // Returns nresults.
+    |  loadri BASE, L->base
+    |  mv_vmstate CARG3, INTERP
+    |  loadri CRET2, L->top
+    |  asli RC, CRET1, #3		// RC = nresults * 8.
+    |  st_vmstate CARG3
+    |  loadri PC, FRAME_PC(BASE)
+    |  sub RA, CRET2, RC		// RA = L->top - nresults*8.
+    |  jump ->vm_returnc
+    break;
+
+  default:
+    fprintf(stderr, "Error: undefined opcode BC_%s\n", bc_names[op]);
+    exit(2);
+    break;
+  }
+}
+
+/* -- Build backend --------------------------------------------------------- */
+
+static int build_backend(BuildCtx *ctx)
+{
+  int op;
+
+  dasm_growpc(Dst, BC__MAX);
+
+  build_subroutines(ctx);
+
+  |.code_op
+  for (op = 0; op < BC__MAX; op++)
+    build_ins(ctx, (BCOp)op, op);
+
+  return BC__MAX;
+}
+
+/* Emit pseudo frame-info for all assembler functions. */
+static void emit_asm_debug(BuildCtx *ctx)
+{
+  int fcofs = (int)((uint8_t *)ctx->glob[GLOB_vm_ffi_call] - ctx->code);
+  switch (ctx->mode) {
+  case BUILD_elfasm:
+    fprintf(ctx->fp, "\t.section .debug_frame,\"\",%%progbits\n");
+    fprintf(ctx->fp,
+	".Lframe0:\n"
+	"\t.long .LECIE0-.LSCIE0\n"
+	".LSCIE0:\n"
+	"\t.long 0xffffffff\n"
+	"\t.byte 0x1\n"
+	"\t.string \"\"\n"
+	"\t.uleb128 0x1\n"
+	"\t.sleb128 -4\n"
+	"\t.byte 31\n"				/* Return address is in R31/LR. */
+	"\t.byte 0xc\n\t.uleb128 29\n\t.uleb128 0\n"	/* def_cfa SP */
+	"\t.align 2\n"
+	".LECIE0:\n\n");
+    fprintf(ctx->fp,
+	".LSFDE0:\n"
+	"\t.long .LEFDE0-.LASFDE0\n"
+	".LASFDE0:\n"
+	"\t.long .Lframe0\n"
+	"\t.long .Lbegin\n"
+	"\t.long %d\n"
+	"\t.byte 0xe\n\t.uleb128 %d\n"		/* def_cfa_offset */
+	"\t.byte 0x9f\n\t.uleb128 1\n",	/* offset R31/LR */
+	fcofs, CFRAME_SIZE);
+    {
+      int i;
+      for (i = 27; i >= 16; i--)  /* offset R16-R27 (callee-saved) */
+	fprintf(ctx->fp, "\t.byte %d\n\t.uleb128 %d\n", 0x80+i, 2+(27-i));
+    }
+    fprintf(ctx->fp,
+	"\t.align 2\n"
+	".LEFDE0:\n\n");
+#if LJ_HASFFI
+    fprintf(ctx->fp,
+	".LSFDE1:\n"
+	"\t.long .LEFDE1-.LASFDE1\n"
+	".LASFDE1:\n"
+	"\t.long .Lframe0\n"
+	"\t.long lj_vm_ffi_call\n"
+	"\t.long %d\n"
+	"\t.byte 0xe\n\t.uleb128 16\n"		/* def_cfa_offset */
+	"\t.byte 0x9f\n\t.uleb128 1\n"		/* offset R31/LR */
+	"\t.byte 0x9e\n\t.uleb128 2\n"		/* offset R30/FP */
+	"\t.align 2\n"
+	".LEFDE1:\n\n", (int)ctx->codesz - fcofs);
+#endif
+    break;
+  default:
+    break;
+  }
+}
