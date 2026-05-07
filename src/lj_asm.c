@@ -89,6 +89,9 @@ typedef struct ASMState {
   MCode *invmcp;	/* Points to invertible loop branch (or NULL). */
   MCode *flagmcp;	/* Pending opportunity to merge flag setting ins. */
   MCode *realign;	/* Realign loop if not NULL. */
+#if LJ_TARGET_HEXAGON
+  MCode *mctail;	/* Tail of trace code (written forward). */
+#endif
 
 #ifdef RID_NUM_KREF
   int32_t krefk[RID_NUM_KREF];
@@ -175,6 +178,8 @@ IRFLDEF(FLOFS)
 #include "lj_emit_ppc.h"
 #elif LJ_TARGET_MIPS
 #include "lj_emit_mips.h"
+#elif LJ_TARGET_HEXAGON
+#include "lj_emit_hexagon.h"
 #else
 #error "Missing instruction emitter for target CPU"
 #endif
@@ -1333,6 +1338,8 @@ static void asm_loop(ASMState *as)
 #include "lj_asm_ppc.h"
 #elif LJ_TARGET_MIPS
 #include "lj_asm_mips.h"
+#elif LJ_TARGET_HEXAGON
+#include "lj_asm_hexagon.h"
 #else
 #error "Missing assembler for target CPU"
 #endif

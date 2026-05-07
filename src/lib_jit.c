@@ -619,6 +619,10 @@ static uint32_t jit_cpudetect(lua_State *L)
   }
 #endif
 #endif
+#elif LJ_TARGET_HEXAGON
+
+  /* No optional CPU features to detect (for now). */
+
 #else
 #error "Missing CPU detection for this architecture"
 #endif
