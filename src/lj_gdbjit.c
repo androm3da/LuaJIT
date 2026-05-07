@@ -301,6 +301,9 @@ enum {
 #elif LJ_TARGET_MIPS
   DW_REG_SP = 29,
   DW_REG_RA = 31,
+#elif LJ_TARGET_HEXAGON
+  DW_REG_SP = 29,
+  DW_REG_RA = 31,
 #else
 #error "Unsupported target architecture"
 #endif
@@ -376,6 +379,8 @@ static const ELFheader elfhdr_template = {
   .machine = 20,
 #elif LJ_TARGET_MIPS
   .machine = 8,
+#elif LJ_TARGET_HEXAGON
+  .machine = 164,
 #else
 #error "Unsupported target architecture"
 #endif
@@ -586,6 +591,12 @@ static void LJ_FASTCALL gdbjit_ehframe(GDBJITctx *ctx)
       DB(DW_CFA_offset|30); DUV(2);
       for (i = 23; i >= 16; i--) { DB(DW_CFA_offset|i); DUV(26-i); }
       for (i = 30; i >= 20; i -= 2) { DB(DW_CFA_offset|32|i); DUV(42-i); }
+    }
+#elif LJ_TARGET_HEXAGON
+    {
+      int i;
+      DB(DW_CFA_offset|DW_REG_RA); DUV(2);
+      for (i = 27; i >= 16; i--) { DB(DW_CFA_offset|i); DUV(29-i); }
     }
 #else
 #error "Unsupported target architecture"

@@ -142,6 +142,8 @@ typedef uint32_t RegCost;
 #include "lj_target_ppc.h"
 #elif LJ_TARGET_MIPS
 #include "lj_target_mips.h"
+#elif LJ_TARGET_HEXAGON
+#include "lj_target_hexagon.h"
 #else
 #error "Missing include for target CPU"
 #endif

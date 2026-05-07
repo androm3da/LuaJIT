@@ -759,7 +759,19 @@ define_setV(setcdataV, GCcdata, LJ_TCDATA)
 define_setV(settabV, GCtab, LJ_TTAB)
 define_setV(setudataV, GCudata, LJ_TUDATA)
 
+#if LJ_TARGET_HEXAGON
+/* Hexagon softfp produces NaN as 0xFFFFFFFF_FFFFFFFF which collides with
+** LuaJIT NaN-boxing type tags. Canonicalize to 0xFFF80000_00000000.
+*/
+static LJ_AINLINE void lj_setnumV_canon(TValue *o, lua_Number x) {
+  o->n = x;
+  if (LJ_UNLIKELY(o->u32.hi > 0xfff80000u))
+    o->u64 = U64x(fff80000,00000000);
+}
+#define setnumV(o, x)		lj_setnumV_canon((o), (x))
+#else
 #define setnumV(o, x)		((o)->n = (x))
+#endif
 #define setnanV(o)		((o)->u64 = U64x(fff80000,00000000))
 #define setpinfV(o)		((o)->u64 = U64x(7ff00000,00000000))
 #define setminfV(o)		((o)->u64 = U64x(fff00000,00000000))

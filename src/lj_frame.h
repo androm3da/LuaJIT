@@ -154,6 +154,30 @@ enum {
 #define CFRAME_OFS_MULTRES	16
 #define CFRAME_SIZE		112
 #define CFRAME_SHIFT_MULTRES	3
+#elif LJ_TARGET_HEXAGON
+/* Frame layout (grows downward, 8-byte aligned):
+**   [padding if needed]
+**   CFRAME_OFS_ERRF:    errf
+**   CFRAME_OFS_NRES:    nres
+**   CFRAME_OFS_PREV:    prev (cframe chain)
+**   CFRAME_OFS_L:       L (lua_State)
+**   CFRAME_OFS_PC:      PC
+**   CFRAME_OFS_MULTRES: multres
+**   Saved R16-R27 (12 regs x 4 = 48 bytes)
+**   Saved FP, LR (8 bytes)
+**   SP -> base
+** Total: 56(regs) + 16(spill) + 24(VM state) + 8(allocframe FP:LR) = 104 bytes
+** Note: allocframe saves FP:LR at SP+(framesize-8)=SP+96.
+**       SAVE_ERRF(92) and SAVE_NRES(88) must not overlap with that area.
+*/
+#define CFRAME_OFS_ERRF		92
+#define CFRAME_OFS_NRES		88
+#define CFRAME_OFS_PREV		84
+#define CFRAME_OFS_L		80
+#define CFRAME_OFS_PC		76
+#define CFRAME_OFS_MULTRES	72
+#define CFRAME_SIZE		104
+#define CFRAME_SHIFT_MULTRES	3
 #else
 #error "Missing CFRAME_* definitions for this architecture"
 #endif

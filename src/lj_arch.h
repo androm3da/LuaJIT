@@ -25,6 +25,8 @@
 #define LUAJIT_ARCH_ppcspe	5
 #define LUAJIT_ARCH_MIPS	6
 #define LUAJIT_ARCH_mips	6
+#define LUAJIT_ARCH_HEXAGON	7
+#define LUAJIT_ARCH_hexagon	7
 
 /* Target OS. */
 #define LUAJIT_OS_OTHER		0
@@ -51,6 +53,8 @@
 #endif
 #elif defined(__mips__) || defined(__mips) || defined(__MIPS__) || defined(__MIPS)
 #define LUAJIT_TARGET	LUAJIT_ARCH_MIPS
+#elif defined(__hexagon__) || defined(__qdsp6__)
+#define LUAJIT_TARGET	LUAJIT_ARCH_HEXAGON
 #else
 #error "Architecture not supported (in this version), see: https://luajit.org/status.html#architectures"
 #endif
@@ -290,6 +294,52 @@
 #define LJ_ARCH_VERSION		10
 #endif
 
+#elif LUAJIT_TARGET == LUAJIT_ARCH_HEXAGON
+
+#define LJ_ARCH_NAME		"hexagon"
+#define LJ_ARCH_BITS		32
+#define LJ_ARCH_ENDIAN		LUAJIT_LE
+#define LJ_TARGET_HEXAGON	1
+#define LJ_TARGET_EHRETREG	0	/* R0 for exception return. */
+#define LJ_TARGET_EHRAREG	31	/* R31 = LR. */
+/* No LJ_TARGET_JUMPRANGE: Hexagon exit stubs use indirect jumps (EXT+TFR+JR)
+** when vm_exit_handler is out of J22 range, so mcode placement is unconstrained.
+** The probing allocator requires JUMPRANGE >= 23 (range > 0), and since we don't
+** need the constraint on a 32-bit target with indirect exit stubs, omit it. */
+#define LJ_TARGET_MASKSHIFT	1
+#define LJ_TARGET_MASKROT	0
+#define LJ_TARGET_UNIFYROT	0
+#define LJ_ARCH_NUMMODE		LJ_NUMMODE_DUAL
+
+/* v65 is minimum; v68+ adds hardware FP. */
+#if defined(__HEXAGON_V68__) || defined(__HEXAGON_V69__) || \
+    defined(__HEXAGON_V71__) || defined(__HEXAGON_V73__) || \
+    defined(__HEXAGON_V75__) || \
+    (defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 68)
+#define LJ_ARCH_VERSION		68
+#define LJ_ARCH_HASFPU		1
+#define LJ_ABI_SOFTFP		0
+#elif defined(__HEXAGON_V65__) || defined(__HEXAGON_V66__) || \
+      defined(__HEXAGON_V67__) || \
+      (defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ >= 65)
+#define LJ_ARCH_VERSION		65
+#define LJ_ARCH_HASFPU		0
+#define LJ_ABI_SOFTFP		1
+#elif !defined(__hexagon__)
+/* Cross-compilation: use Makefile-provided values or default to softfp. */
+#ifndef LJ_ARCH_VERSION
+#define LJ_ARCH_VERSION		65
+#endif
+#ifndef LJ_ARCH_HASFPU
+#define LJ_ARCH_HASFPU		0
+#endif
+#ifndef LJ_ABI_SOFTFP
+#define LJ_ABI_SOFTFP		1
+#endif
+#else
+#error "Need at least Hexagon v65"
+#endif
+
 #else
 #error "No target architecture defined"
 #endif
@@ -312,7 +362,7 @@
 #if (__GNUC__ < 4) || ((__GNUC__ == 4) && __GNUC_MINOR__ < 2)
 #error "Need at least GCC 4.2 or newer"
 #endif
-#elif !LJ_TARGET_PS3
+#elif !LJ_TARGET_PS3 && !LJ_TARGET_HEXAGON
 #if (__GNUC__ < 4) || ((__GNUC__ == 4) && __GNUC_MINOR__ < 3)
 #error "Need at least GCC 4.3 or newer"
 #endif
@@ -360,6 +410,8 @@
 #error "No support for MIPS64, use LuaJIT v2.1+"
 #undef LJ_TARGET_MIPS
 #endif
+#elif LJ_TARGET_HEXAGON
+/* Hexagon constraints validated in arch properties section. */
 #endif
 #endif
 
@@ -404,7 +456,14 @@
 #ifndef LJ_ABI_SOFTFP
 #define LJ_ABI_SOFTFP		0
 #endif
+#if LJ_TARGET_HEXAGON
+/* Hexagon has no separate FPR file; FP values reside in GPR pairs.
+** The JIT backend always uses softfp-style IR splitting. */
+#define LJ_SOFTFP		1
+#define LJ_SOFTFP32		1
+#else
 #define LJ_SOFTFP		(!LJ_ARCH_HASFPU)
+#endif
 
 #if LJ_ARCH_ENDIAN == LUAJIT_BE
 #define LJ_LE			0

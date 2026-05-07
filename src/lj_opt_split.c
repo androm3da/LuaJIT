@@ -7,6 +7,7 @@
 #define LUA_CORE
 
 #include "lj_obj.h"
+#include "lj_dispatch.h"
 
 #if LJ_HASJIT && (LJ_SOFTFP || (LJ_32 && LJ_HASFFI))
 
@@ -335,6 +336,11 @@ static void split_ir(jit_State *J)
       case IR_ALOAD: case IR_HLOAD: case IR_ULOAD: case IR_VLOAD:
       case IR_STRTO:
 	hi = split_emit(J, IRT(IR_HIOP, IRT_SOFTFP), nref, nref);
+	break;
+      case IR_FLOAD:
+	lua_assert(ir->op1 == REF_NIL);
+	hi = lj_ir_kint(J, *(int32_t*)((char*)J2GG(J) + (ir->op2 << 2) + LJ_LE*4));
+	nir->op2 += LJ_BE*1;
 	break;
       case IR_XLOAD: {
 	IRIns inslo = *nir;  /* Save/undo the emit of the lo XLOAD. */

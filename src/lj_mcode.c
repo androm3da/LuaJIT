@@ -44,6 +44,49 @@ void lj_mcode_sync(void *start, void *end)
   sys_icache_invalidate(start, (char *)end-(char *)start);
 #elif LJ_TARGET_PPC
   lj_vm_cachesync(start, end);
+#elif LJ_TARGET_HEXAGON
+  /* Hexagon cache synchronization for self-modifying code.
+  ** Per PRM Section 5.11 "Memory Ordering", recommended sequence:
+  ** 1. For each cache line: DCCLEANINVA(addr) - flush data cache
+  ** 2. SYNCHT - memory barrier
+  ** 3. For each cache line: ICINVA(addr) - invalidate instruction cache
+  ** 4. ISYNC - instruction synchronization barrier
+  ** Note: Under QEMU user-mode emulation, these are handled as NOPs since
+  ** QEMU manages icache coherency transparently.
+  */
+  {
+    char *p = (char *)start;
+    char *e = (char *)end;
+
+    /* First loop: flush data cache lines */
+    __asm__ __volatile__(
+      "1:\n"
+      "  dccleaninva(%[ptr])\n"
+      "  %[ptr] = add(%[ptr], #32)\n"
+      "  p0 = cmp.gtu(%[end], %[ptr])\n"
+      "  if (p0) jump 1b\n"
+      "syncht\n"
+      : [ptr] "+r"(p)
+      : [end] "r"(e)
+      : "p0", "memory"
+    );
+
+    /* Reset pointer for second loop */
+    p = (char *)start;
+
+    /* Second loop: invalidate instruction cache lines */
+    __asm__ __volatile__(
+      "2:\n"
+      "  icinva(%[ptr])\n"
+      "  %[ptr] = add(%[ptr], #32)\n"
+      "  p0 = cmp.gtu(%[end], %[ptr])\n"
+      "  if (p0) jump 2b\n"
+      "isync\n"
+      : [ptr] "+r"(p)
+      : [end] "r"(e)
+      : "p0", "memory"
+    );
+  }
 #elif defined(__GNUC__)
   __clear_cache(start, end);
 #else
